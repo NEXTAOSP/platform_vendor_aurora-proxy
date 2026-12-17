@@ -88,7 +88,7 @@ func (t *routingTransaction) Start(ctx context.Context) (result error) {
 	if lease == "" {
 		if err != nil {
 			t.state = "stopped"
-			return errors.New("routing resources unavailable")
+			return fmt.Errorf("routing resources unavailable: %w", err)
 		}
 		t.state = "cleanup-required"
 		return errors.New("network owner returned an invalid lease")
@@ -117,7 +117,11 @@ func (t *routingTransaction) Start(ctx context.Context) (result error) {
 				return err
 			}
 		}
-		for _, payload := range []string{family.Mangle, family.Filter} {
+		payloads := []string{family.Mangle, family.Filter}
+		if family.Nat != "" {
+			payloads = append(payloads, family.Nat)
+		}
+		for _, payload := range payloads {
 			if err := t.apply(ctx, routingOperation{Family: family.Family, Kind: "restore", Payload: payload}); err != nil {
 				return err
 			}
@@ -161,8 +165,11 @@ func (t *routingTransaction) Run(ctx context.Context) error {
 	return t.monitor(ctx, ticker.C)
 }
 
+const maxTransientHealthFailures = 3
+
 func (t *routingTransaction) monitor(ctx context.Context, ticks <-chan time.Time) error {
 	var reason error
+	consecutiveFailures := 0
 	for reason == nil {
 		select {
 		case <-ctx.Done():
@@ -183,7 +190,16 @@ func (t *routingTransaction) monitor(ctx context.Context, ticks <-chan time.Time
 			if ctx.Err() != nil {
 				return t.cleanupAfterRun(nil)
 			}
-			if err != nil {
+			if err == nil {
+				consecutiveFailures = 0
+				continue
+			}
+			if errors.Is(err, errCoreDead) {
+				reason = errors.New("proxy prerequisites lost during session")
+				continue
+			}
+			consecutiveFailures++
+			if consecutiveFailures >= maxTransientHealthFailures {
 				reason = errors.New("proxy prerequisites lost during session")
 			}
 		}

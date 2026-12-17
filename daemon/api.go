@@ -86,6 +86,7 @@ type daemonServer struct {
 	stateDir string
 	core     *coreSupervisor
 
+	lifecycleMu   sync.Mutex
 	mu            sync.Mutex
 	state         daemonState
 	profileID     string
@@ -95,8 +96,10 @@ type daemonServer struct {
 	lastError     string
 	routeCancel   context.CancelFunc
 	routeDone     chan error
+	dnsPort       int // 0 = default, -1 = core DNS disabled (no redirect)
 
-	coreProxy *httputil.ReverseProxy
+	coreTransport *http.Transport
+	coreProxy     *httputil.ReverseProxy
 }
 
 func newDaemonServer(stateDir, coreBin string, coreUID, coreGID int) *daemonServer {
@@ -106,9 +109,11 @@ func newDaemonServer(stateDir, coreBin string, coreUID, coreGID int) *daemonServ
 		core:     sup,
 		state:    stateStopped,
 	}
+	// Without this callback a crashed core leaves TPROXY rules attached and the phone offline.
+	sup.onExit = d.handleCoreUnexpectedExit
 	target, _ := url.Parse("http://aurora-core.local")
 	rp := httputil.NewSingleHostReverseProxy(target)
-	rp.Transport = &http.Transport{
+	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", sup.coreSocketPath())
 		},
@@ -116,9 +121,11 @@ func newDaemonServer(stateDir, coreBin string, coreUID, coreGID int) *daemonServ
 		IdleConnTimeout:       30 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
+	rp.Transport = transport
 	rp.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "core unreachable: " + err.Error()})
 	}
+	d.coreTransport = transport
 	d.coreProxy = rp
 	return d
 }
@@ -129,11 +136,12 @@ func (d *daemonServer) routes() http.Handler {
 	mux.HandleFunc("POST /v1/start", d.handleStart)
 	mux.HandleFunc("POST /v1/stop", d.handleStop)
 	mux.HandleFunc("POST /v1/reload", d.handleReload)
+	mux.HandleFunc("POST /v1/routing/refresh", d.handleRefreshRouting)
 	mux.HandleFunc("POST /v1/profile/inspect", d.handleInspect)
 	mux.HandleFunc("POST /v1/profile/compile", d.handleCompile)
 	mux.HandleFunc("POST /v1/recover", d.handleRecover)
 	mux.HandleFunc("/v1/core/", d.handleCoreProxy)
-	return mux
+	return peerAuthMiddleware(mux)
 }
 
 func (d *daemonServer) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -200,34 +208,44 @@ func (d *daemonServer) handleStart(w http.ResponseWriter, r *http.Request) {
 
 	compiled, err := d.core.CompileProfile(r.Context(), []byte(req.ProfileYAML), req.Subscription, req.Overrides, true)
 	if err != nil {
-		d.setError(err)
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "profile compile failed: " + err.Error()})
-		return
+		// Fall back to offline structural compilation when `--validate` fails due to missing
+		// geodata / unreachable remote rule-providers so an offline device can still start.
+		var offlineErr error
+		compiled, offlineErr = d.core.CompileProfile(r.Context(), []byte(req.ProfileYAML), req.Subscription, req.Overrides, false)
+		if offlineErr != nil {
+			// Pre-flight compile failure must not clobber an already running healthy session.
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "profile compile failed: " + err.Error()})
+			return
+		}
+	}
+
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
+
+	dnsPort := 0
+	if !dnsEnabledInProfile(compiled) {
+		dnsPort = -1
 	}
 
 	d.mu.Lock()
 	if d.state == stateStarting || d.state == stateStopping {
 		d.mu.Unlock()
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "代理正在切换状态，请稍后再试"})
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "daemon transition already in progress"})
 		return
 	}
 	coreAlive, _, _, _ := d.core.Status()
-	needStop := d.state == stateRunning || d.state == stateError || coreAlive
-	d.state = stateStarting
-	d.lastError = ""
-	d.mu.Unlock()
-
-	if needStop {
+	if d.state == stateRunning || d.state == stateError || coreAlive {
+		d.mu.Unlock()
+		// Clean stop first before restarting with new profile/policy.
 		if err := d.stopInternal(r.Context()); err != nil {
-			d.setError(err)
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to stop active session: " + err.Error()})
 			return
 		}
 		d.mu.Lock()
-		d.state = stateStarting
-		d.lastError = ""
-		d.mu.Unlock()
 	}
+	d.state = stateStarting
+	d.lastError = ""
+	d.mu.Unlock()
 
 	pid, err := d.core.Start(r.Context(), compiled)
 	if err != nil {
@@ -242,18 +260,15 @@ func (d *daemonServer) handleStart(w http.ResponseWriter, r *http.Request) {
 			ExemptUIDs:      req.ExemptUIDs,
 			ApplicationUIDs: req.ApplicationUIDs,
 			Bypass:          bypassPrefixes,
+			DNSPort:         dnsPort,
+			CoreAlive:       d.core.Alive,
 		}
 		routeCtx, routeCancel := context.WithCancel(context.Background())
 		routeDone := make(chan error, 1)
 		readyCh := make(chan struct{})
 		var readyOnce sync.Once
-
-		d.mu.Lock()
-		d.routeCancel = routeCancel
-		d.routeDone = routeDone
-		d.mu.Unlock()
-
 		readyFile, readySession := d.core.readiness()
+
 		go func() {
 			err := policy.RunSession(
 				routeCtx,
@@ -287,13 +302,9 @@ func (d *daemonServer) handleStart(w http.ResponseWriter, r *http.Request) {
 				d.lastError = err.Error()
 				d.state = stateError
 			}
-			d.routeCancel = nil
-			d.routeDone = nil
 			d.mu.Unlock()
 			if failed {
-				// Routing is already torn down and the lease released, so the daemon owns no
-				// kernel state that still points at this core. Stop it instead of leaving an
-				// orphaned core running behind a failed session.
+				// Routing is gone; do not leave an orphan core running.
 				_ = d.core.Stop()
 			}
 			routeDone <- err
@@ -325,6 +336,7 @@ func (d *daemonServer) handleStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	d.mu.Lock()
+	d.dnsPort = dnsPort
 	d.state = stateRunning
 	d.profileID = req.ProfileID
 	d.lastError = ""
@@ -334,13 +346,8 @@ func (d *daemonServer) handleStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *daemonServer) handleStop(w http.ResponseWriter, r *http.Request) {
-	d.mu.Lock()
-	if d.state == stateStarting {
-		d.mu.Unlock()
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "代理正在启动，请稍后再试"})
-		return
-	}
-	d.mu.Unlock()
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
 	if err := d.stopInternal(r.Context()); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -395,22 +402,173 @@ func (d *daemonServer) stopInternal(ctx context.Context) error {
 	return combined
 }
 
+func (d *daemonServer) handleCoreUnexpectedExit(err error) {
+	_ = os.Remove(d.core.coreReadyPath())
+	d.mu.Lock()
+	cancel := d.routeCancel
+	if d.state == stateRunning || d.state == stateStarting {
+		d.state = stateError
+		if err != nil {
+			d.lastError = "core exited unexpectedly: " + err.Error()
+		} else {
+			d.lastError = "core exited unexpectedly"
+		}
+	}
+	d.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if d.coreTransport != nil {
+		d.coreTransport.CloseIdleConnections()
+	}
+}
+
 func (d *daemonServer) handleReload(w http.ResponseWriter, r *http.Request) {
 	var req reloadRequest
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
 	compiled, err := d.core.CompileProfile(r.Context(), []byte(req.ProfileYAML), req.Subscription, req.Overrides, true)
 	if err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error()})
 		return
 	}
-	if err := d.core.Reload(compiled); err != nil {
+	if err := d.core.Reload(r.Context(), compiled); err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"reloaded": true})
+}
+
+func (d *daemonServer) handleRefreshRouting(w http.ResponseWriter, r *http.Request) {
+	var req startRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	policyRaw := req.Policy
+	if len(bytesTrimSpace(policyRaw)) == 0 {
+		policyRaw = json.RawMessage(`{"version":1,"mode":"default-direct","rules":[]}`)
+	}
+	normalizedPolicy, err := policy.Normalize(policyRaw)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid policy: " + err.Error()})
+		return
+	}
+	bypassPrefixes := make([]netip.Prefix, 0, len(req.BypassNetworks))
+	for _, cidr := range req.BypassNetworks {
+		p, err := netip.ParsePrefix(strings.TrimSpace(cidr))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid bypass CIDR: " + cidr})
+			return
+		}
+		bypassPrefixes = append(bypassPrefixes, p)
+	}
+
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
+
+	coreAlive, pid, _, _ := d.core.Status()
+	d.mu.Lock()
+	running := d.state == stateRunning && coreAlive && pid > 0
+	cancel := d.routeCancel
+	done := d.routeDone
+	dnsPort := d.dnsPort
+	d.mu.Unlock()
+	if !running {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "proxy is not running"})
+		return
+	}
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+		}
+	}
+
+	opts := policy.RoutingOptions{
+		CoreUID:         d.core.coreUID,
+		ExemptUIDs:      req.ExemptUIDs,
+		ApplicationUIDs: req.ApplicationUIDs,
+		Bypass:          bypassPrefixes,
+		DNSPort:         dnsPort,
+		CoreAlive:       d.core.Alive,
+	}
+	routeCtx, routeCancel := context.WithCancel(context.Background())
+	routeDone := make(chan error, 1)
+	readyCh := make(chan struct{})
+	var readyOnce sync.Once
+
+	d.mu.Lock()
+	d.routeCancel = routeCancel
+	d.routeDone = routeDone
+	d.mu.Unlock()
+
+	readyFile, readySession := d.core.readiness()
+	go func() {
+		err := policy.RunSession(
+			routeCtx,
+			normalizedPolicy,
+			opts,
+			pid,
+			d.core.coreBin,
+			readyFile,
+			readySession,
+			filepath.Join(d.stateDir, "routing"),
+			func(table, prio int) {
+				d.mu.Lock()
+				d.routeTable = table
+				d.rulePriority = prio
+				d.routingActive = true
+				d.mu.Unlock()
+			},
+			func() {
+				d.mu.Lock()
+				d.routingActive = true
+				d.mu.Unlock()
+				readyOnce.Do(func() { close(readyCh) })
+			},
+		)
+		d.mu.Lock()
+		d.routingActive = false
+		d.routeTable = 0
+		d.rulePriority = 0
+		failed := err != nil && !errors.Is(err, context.Canceled)
+		if failed {
+			d.lastError = err.Error()
+			d.state = stateError
+		}
+		d.routeCancel = nil
+		d.routeDone = nil
+		d.mu.Unlock()
+		if failed {
+			_ = d.core.Stop()
+			if d.coreTransport != nil {
+				d.coreTransport.CloseIdleConnections()
+			}
+		}
+		routeDone <- err
+		close(routeDone)
+	}()
+
+	select {
+	case <-readyCh:
+		d.handleStatus(w, r)
+	case err := <-routeDone:
+		if err == nil {
+			err = errors.New("routing session exited prematurely")
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	case <-r.Context().Done():
+		writeJSON(w, http.StatusRequestTimeout, map[string]any{"error": "routing refresh canceled"})
+	}
 }
 
 func (d *daemonServer) handleInspect(w http.ResponseWriter, r *http.Request) {
@@ -444,6 +602,15 @@ func (d *daemonServer) handleCompile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *daemonServer) handleRecover(w http.ResponseWriter, r *http.Request) {
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
+	d.mu.Lock()
+	st := d.state
+	d.mu.Unlock()
+	if st == stateStarting || st == stateRunning || st == stateStopping {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "cannot recover while daemon is " + string(st)})
+		return
+	}
 	if err := policy.Recover(r.Context(), filepath.Join(d.stateDir, "routing")); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -458,12 +625,20 @@ func (d *daemonServer) handleCoreProxy(w http.ResponseWriter, r *http.Request) {
 	if subpath == "" {
 		subpath = "/"
 	}
+	rawSubpath := ""
+	if r.URL.RawPath != "" {
+		rawSubpath = strings.TrimPrefix(r.URL.RawPath, "/v1/core")
+		if rawSubpath == "" {
+			rawSubpath = "/"
+		}
+	}
 	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 		d.proxyWebSocket(w, r, subpath)
 		return
 	}
 	r2 := r.Clone(r.Context())
 	r2.URL.Path = subpath
+	r2.URL.RawPath = rawSubpath
 	r2.RequestURI = ""
 	d.coreProxy.ServeHTTP(w, r2)
 }
@@ -539,4 +714,28 @@ func bytesTrimSpace(raw []byte) []byte {
 
 func checkNoLocalError(err error) bool {
 	return err == nil || errors.Is(err, os.ErrNotExist)
+}
+
+// dnsEnabledInProfile reports whether the compiled Mihomo profile runs its DNS server.
+// When the profile disables it, the daemon must not redirect port 53 to it, or every
+// lookup on the phone is black-holed.
+func dnsEnabledInProfile(compiled []byte) bool {
+	inDNS := false
+	for _, line := range strings.Split(string(compiled), "\n") {
+		trimmed := strings.TrimRight(line, " \t\r")
+		if trimmed == "" || strings.HasPrefix(strings.TrimSpace(trimmed), "#") {
+			continue
+		}
+		if !strings.HasPrefix(trimmed, " ") && !strings.HasPrefix(trimmed, "\t") {
+			inDNS = trimmed == "dns:"
+			continue
+		}
+		if inDNS {
+			switch strings.TrimSpace(trimmed) {
+			case "enable: false", "enable: \"false\"", "enable: 'false'":
+				return false
+			}
+		}
+	}
+	return true
 }

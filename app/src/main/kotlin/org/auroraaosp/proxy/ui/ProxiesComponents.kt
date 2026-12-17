@@ -32,19 +32,21 @@ internal fun ProxiesBoard(
     onUpdateProvider: (ProviderItem) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    if (!state.status.isRunning) {
+    if (state.groups.isEmpty()) {
         Column(
             modifier = Modifier.fillMaxWidth().padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text("代理核心未启动", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            Text("请在「仪表盘」启动系统透明代理后查看与切换策略组和节点。", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-        }
-        return
-    }
-    if (state.groups.isEmpty()) {
-        Column(Modifier.fillMaxWidth().padding(20.dp)) {
-            Text("正在加载策略组…", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+            Text(
+                if (state.status.isRunning) "正在加载策略组…" else "暂无可显示的代理节点",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                if (state.status.isRunning) "请稍候正在同步核心节点状态。" else "请先在「配置」页面导入并激活配置后查看节点。",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+            )
         }
         return
     }
@@ -59,6 +61,20 @@ internal fun ProxiesBoard(
         modifier = Modifier.fillMaxWidth().padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        if (!state.status.isRunning) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = colors.secondaryContainer.copy(alpha = 0.6f),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    "核心未启动 · 当前为离线预览节点（启动代理后可测速与实时切换）",
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSecondaryContainer,
+                )
+            }
+        }
         // Group tabs
         Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),

@@ -3,6 +3,7 @@ package org.auroraaosp.proxy.data
 
 import android.content.Context
 import android.util.Base64
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -16,9 +17,21 @@ import org.json.JSONObject
 
 class ProxyRepository(private val context: Context) {
 
+    companion object {
+        private val stateLock = Any()
+        private val PROFILE_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,64}$")
+        private const val MAX_REDIRECTS = 5
+        private const val MAX_SUBSCRIPTION_BYTES = 16 * 1024 * 1024
+    }
+
     private val rootDir = File(context.filesDir, "aurora-proxy").apply { mkdirs() }
     private val profilesDir = File(rootDir, "profiles").apply { mkdirs() }
     private val stateFile = File(rootDir, "state.json")
+
+    data class StartPayloadResult(
+        val payload: JSONObject,
+        val warnings: List<String>,
+    )
 
     data class PersistedState(
         val profiles: List<ProfileItem> = emptyList(),
@@ -38,7 +51,11 @@ class ProxyRepository(private val context: Context) {
         val expireEpochSec: Long = 0L,
     )
 
-    fun loadState(): PersistedState {
+    fun loadState(): PersistedState = synchronized(stateLock) {
+        loadStateLocked()
+    }
+
+    private fun loadStateLocked(): PersistedState {
         if (!stateFile.exists()) return PersistedState()
         return runCatching {
             val root = JSONObject(stateFile.readText())
@@ -59,7 +76,17 @@ class ProxyRepository(private val context: Context) {
         }.getOrDefault(PersistedState())
     }
 
-    fun saveState(state: PersistedState) {
+    fun saveState(state: PersistedState) = synchronized(stateLock) {
+        saveStateLocked(state)
+    }
+
+    fun updateState(transform: (PersistedState) -> PersistedState): PersistedState = synchronized(stateLock) {
+        val updated = transform(loadStateLocked())
+        saveStateLocked(updated)
+        updated
+    }
+
+    private fun saveStateLocked(state: PersistedState) {
         val root = JSONObject().apply {
             put("version", 1)
             put("active_profile_id", state.activeProfileId)
@@ -69,12 +96,27 @@ class ProxyRepository(private val context: Context) {
             put("webdav", state.webDav.toJson())
             put("zerotier", state.zeroTier.toJson())
         }
-        val tmp = File(rootDir, "state.json.tmp")
-        tmp.writeText(root.toString(2))
-        tmp.renameTo(stateFile)
+        val tmp = File.createTempFile("state-", ".tmp", rootDir)
+        try {
+            tmp.writeText(root.toString(2))
+            if (!tmp.renameTo(stateFile)) {
+                tmp.copyTo(stateFile, overwrite = true)
+                tmp.delete()
+            }
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw t
+        }
     }
 
-    fun profileFile(id: String): File = File(profilesDir, "$id.yaml")
+    fun profileFile(id: String): File {
+        require(PROFILE_ID_REGEX.matches(id)) { "非法的配置 ID：$id" }
+        val file = File(profilesDir, "$id.yaml")
+        val canonicalParent = file.canonicalFile.parentFile
+        val expectedParent = profilesDir.canonicalFile
+        require(canonicalParent == expectedParent) { "非法的配置路径：$id" }
+        return file
+    }
 
     fun readProfileContent(id: String): String {
         val f = profileFile(id)
@@ -82,9 +124,18 @@ class ProxyRepository(private val context: Context) {
     }
 
     fun writeProfileContent(id: String, content: String) {
-        val tmp = File(profilesDir, "$id.yaml.tmp")
-        tmp.writeText(content)
-        tmp.renameTo(profileFile(id))
+        val target = profileFile(id)
+        val tmp = File.createTempFile("profile-", ".tmp", profilesDir)
+        try {
+            tmp.writeText(content)
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw t
+        }
     }
 
     fun deleteProfileContent(id: String) {
@@ -95,47 +146,81 @@ class ProxyRepository(private val context: Context) {
 
     suspend fun fetchSubscription(urlStr: String): Result<SubscriptionFetchResult> = withContext(Dispatchers.IO) {
         runCatching {
-            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15_000
-                readTimeout = 20_000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "clash-verge/v2.0.0 FlClash/0.8 AuroraProxy/1.0")
-            }
-            try {
-                val code = conn.responseCode
-                if (code !in 200..299) error("订阅下载失败：HTTP $code")
-                val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
-                if (body.isBlank()) error("订阅内容为空")
+            var currentUrl = URL(urlStr)
+            var redirects = 0
+            while (true) {
+                val protocol = currentUrl.protocol.lowercase()
+                require(protocol == "http" || protocol == "https") { "不支持的订阅协议：$protocol" }
+                val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 15_000
+                    readTimeout = 20_000
+                    instanceFollowRedirects = false
+                    setRequestProperty("User-Agent", "clash-verge/v2.0.0 FlClash/0.8 AuroraProxy/1.0")
+                }
+                try {
+                    val code = conn.responseCode
+                    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                        val location = conn.getHeaderField("Location")
+                            ?: error("订阅重定向缺少 Location 头 (HTTP $code)")
+                        redirects++
+                        if (redirects > MAX_REDIRECTS) error("订阅重定向次数过多（超过 $MAX_REDIRECTS 次）")
+                        currentUrl = URL(currentUrl, location)
+                        continue
+                    }
+                    if (code !in 200..299) error("订阅下载失败：HTTP $code")
+                    if (conn.contentLengthLong > MAX_SUBSCRIPTION_BYTES) {
+                        error("订阅文件过大（超过 16 MB）")
+                    }
+                    val bodyBytes = conn.inputStream.use { input ->
+                        val out = ByteArrayOutputStream()
+                        val buf = ByteArray(16 * 1024)
+                        var totalRead = 0
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            totalRead += n
+                            if (totalRead > MAX_SUBSCRIPTION_BYTES) {
+                                error("订阅文件过大（超过 16 MB）")
+                            }
+                            out.write(buf, 0, n)
+                        }
+                        out.toByteArray()
+                    }
+                    val body = String(bodyBytes, StandardCharsets.UTF_8)
+                    if (body.isBlank()) error("订阅内容为空")
 
-                var upload = 0L
-                var download = 0L
-                var total = 0L
-                var expire = 0L
-                conn.getHeaderField("Subscription-Userinfo")?.let { hdr ->
-                    hdr.split(';').forEach { part ->
-                        val kv = part.trim().split('=', limit = 2)
-                        if (kv.size == 2) {
-                            val v = kv[1].trim().toLongOrNull() ?: 0L
-                            when (kv[0].trim().lowercase()) {
-                                "upload" -> upload = v
-                                "download" -> download = v
-                                "total" -> total = v
-                                "expire" -> expire = v
+                    var upload = 0L
+                    var download = 0L
+                    var total = 0L
+                    var expire = 0L
+                    conn.getHeaderField("Subscription-Userinfo")?.let { hdr ->
+                        hdr.split(';').forEach { part ->
+                            val kv = part.trim().split('=', limit = 2)
+                            if (kv.size == 2) {
+                                val v = kv[1].trim().toLongOrNull() ?: 0L
+                                when (kv[0].trim().lowercase()) {
+                                    "upload" -> upload = v
+                                    "download" -> download = v
+                                    "total" -> total = v
+                                    "expire" -> expire = v
+                                }
                             }
                         }
                     }
+                    val cd = conn.getHeaderField("Content-Disposition")
+                    val suggestedName = cd?.let {
+                        Regex("filename\\*?=(?:UTF-8'')?\"?([^\";]+)\"?", RegexOption.IGNORE_CASE)
+                            .find(it)?.groupValues?.getOrNull(1)
+                            ?.let { raw -> runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw) }
+                            ?.removeSuffix(".yaml")?.removeSuffix(".yml")
+                    }
+                    return@runCatching SubscriptionFetchResult(body, suggestedName, upload, download, total, expire)
+                } finally {
+                    conn.disconnect()
                 }
-                val cd = conn.getHeaderField("Content-Disposition")
-                val suggestedName = cd?.let {
-                    Regex("filename\\*?=(?:UTF-8'')?\"?([^\";]+)\"?", RegexOption.IGNORE_CASE)
-                        .find(it)?.groupValues?.getOrNull(1)
-                        ?.let { raw -> runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw) }
-                        ?.removeSuffix(".yaml")?.removeSuffix(".yml")
-                }
-                SubscriptionFetchResult(body, suggestedName, upload, download, total, expire)
-            } finally {
-                conn.disconnect()
             }
+            @Suppress("UNREACHABLE_CODE")
+            error("订阅请求意外终止")
         }
     }
 
@@ -166,6 +251,10 @@ class ProxyRepository(private val context: Context) {
             }
         }
         val contents = bundle.optJSONObject("profile_contents") ?: JSONObject()
+        profiles.forEach { p ->
+            // Validate every profile ID before writing anything or persisting state.
+            profileFile(p.id)
+        }
         profiles.forEach { p ->
             val yaml = contents.optString(p.id, "")
             if (yaml.isNotBlank()) writeProfileContent(p.id, yaml)
@@ -254,7 +343,7 @@ class ProxyRepository(private val context: Context) {
     fun buildStartRequestPayload(
         state: PersistedState,
         resolver: PackageUidResolver,
-    ): Result<JSONObject> = runCatching {
+    ): Result<StartPayloadResult> = runCatching {
         val active = state.profiles.find { it.id == state.activeProfileId }
             ?: state.profiles.firstOrNull()
             ?: error("请先导入并选择一个代理配置")
@@ -271,7 +360,7 @@ class ProxyRepository(private val context: Context) {
         }
         bypass += state.settings.customBypassCidrs
 
-        JSONObject().apply {
+        val payload = JSONObject().apply {
             put("profile_id", active.id)
             put("profile_yaml", yaml)
             put("subscription", active.isSubscription)
@@ -281,5 +370,6 @@ class ProxyRepository(private val context: Context) {
             put("exempt_uids", JSONArray(resolved.exemptUids))
             put("bypass_networks", JSONArray(bypass.distinct()))
         }
+        StartPayloadResult(payload = payload, warnings = resolved.warnings)
     }
 }

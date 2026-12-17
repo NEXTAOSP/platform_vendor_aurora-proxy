@@ -10,4 +10,4 @@ service aurora_proxy_daemon /system_ext/bin/aurora_proxy_daemon --state-dir /dat
     group root system inet net_raw
     capabilities NET_ADMIN NET_RAW NET_BIND_SERVICE SETUID SETGID SETPCAP CHOWN
     socket aurora_proxy stream 0666 system system
-    writepid /dev/cpuset/system-background/tasks
+    task_profiles ServiceCapacityLow

@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,6 +55,8 @@ type coreSupervisor struct {
 	// against the core's dedicated UID.
 	stdinW       *os.File
 	readySession string
+	stopping     bool
+	onExit       func(err error)
 }
 
 func newCoreSupervisor(coreBin, stateDir string, coreUID, coreGID int) *coreSupervisor {
@@ -175,30 +179,58 @@ func (s *coreSupervisor) chownCoreHome() {
 		return
 	}
 	home := s.coreHomeDir()
-	_ = os.Chown(home, 0, s.coreGID)
-	_ = os.Chmod(home, 0o770)
-	if entries, err := os.ReadDir(home); err == nil {
-		for _, entry := range entries {
-			p := filepath.Join(home, entry.Name())
-			info, err := os.Lstat(p)
-			if err != nil {
-				continue
-			}
-			_ = os.Chown(p, s.coreUID, s.coreGID)
-			if info.Mode().IsRegular() {
-				_ = os.Chmod(p, 0o660)
-			}
+	_ = filepath.WalkDir(home, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if p == home {
+			_ = os.Chown(p, 0, s.coreGID)
+			_ = os.Chmod(p, 0o770)
+			return nil
+		}
+		_ = os.Chown(p, s.coreUID, s.coreGID)
+		if d.IsDir() {
+			_ = os.Chmod(p, 0o770)
+		} else if d.Type().IsRegular() {
+			_ = os.Chmod(p, 0o660)
+		}
+		return nil
+	})
+}
+
+func (s *coreSupervisor) dropPrivsAttr(pdeathsig syscall.Signal, ambientCaps []uintptr) *syscall.SysProcAttr {
+	attr := &syscall.SysProcAttr{}
+	if pdeathsig != 0 {
+		attr.Pdeathsig = pdeathsig
+	}
+	if os.Geteuid() == 0 && s.coreUID > 0 {
+		attr.Credential = &syscall.Credential{
+			Uid:    uint32(s.coreUID),
+			Gid:    uint32(s.coreGID),
+			Groups: []uint32{uint32(s.coreGID), 3003, 3004},
+		}
+		if len(ambientCaps) > 0 {
+			attr.AmbientCaps = ambientCaps
 		}
 	}
+	return attr
 }
 
 func (s *coreSupervisor) CompileProfile(ctx context.Context, rawProfile []byte, subscription bool, overridesJSON []byte, validate bool) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 
+	if err := s.ensureCoreHome(); err != nil {
+		return nil, err
+	}
+	homeDir := s.coreHomeDir()
+
 	var ovPath string
 	if len(bytes.TrimSpace(overridesJSON)) > 0 {
-		tmp, err := os.CreateTemp(s.stateDir, ".aurora-ov-*.json")
+		tmp, err := os.CreateTemp(homeDir, ".aurora-ov-*.json")
 		if err != nil {
 			return nil, err
 		}
@@ -208,15 +240,23 @@ func (s *coreSupervisor) CompileProfile(ctx context.Context, rawProfile []byte, 
 			tmp.Close()
 			return nil, err
 		}
+		_ = tmp.Chmod(0o660)
 		tmp.Close()
+		if os.Geteuid() == 0 && s.coreUID > 0 {
+			_ = os.Chown(ovPath, s.coreUID, s.coreGID)
+		}
 	}
 
-	outTmp, err := os.CreateTemp(s.stateDir, ".aurora-compiled-*.yaml")
+	outTmp, err := os.CreateTemp(homeDir, ".aurora-compiled-*.yaml")
 	if err != nil {
 		return nil, err
 	}
 	outPath := outTmp.Name()
+	_ = outTmp.Chmod(0o660)
 	outTmp.Close()
+	if os.Geteuid() == 0 && s.coreUID > 0 {
+		_ = os.Chown(outPath, s.coreUID, s.coreGID)
+	}
 	defer os.Remove(outPath)
 
 	args := []string{"compile", "--input", "-", "--output", outPath}
@@ -227,12 +267,12 @@ func (s *coreSupervisor) CompileProfile(ctx context.Context, rawProfile []byte, 
 		args = append(args, "--overrides", ovPath)
 	}
 	if validate {
-		_ = s.ensureCoreHome()
-		args = append(args, "--validate", "-d", s.coreHomeDir())
+		args = append(args, "--validate", "-d", homeDir)
 	}
 
 	cmd := exec.CommandContext(ctx, s.coreBin, args...)
 	cmd.Env = s.coreEnv()
+	cmd.SysProcAttr = s.dropPrivsAttr(0, nil)
 	cmd.Stdin = bytes.NewReader(rawProfile)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -271,6 +311,8 @@ func (s *coreSupervisor) InspectProfile(ctx context.Context, rawProfile []byte, 
 		args = append(args, "--subscription")
 	}
 	cmd := exec.CommandContext(ctx, s.coreBin, args...)
+	cmd.Env = s.coreEnv()
+	cmd.SysProcAttr = s.dropPrivsAttr(0, nil)
 	cmd.Stdin = bytes.NewReader(rawProfile)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -331,20 +373,9 @@ func (s *coreSupervisor) Start(ctx context.Context, compiledYAML []byte) (int, e
 		return 0, err
 	}
 	cmd.Stdin = stdinR
-	attr := &syscall.SysProcAttr{
-		Pdeathsig: syscall.SIGTERM,
-	}
 	// When running as root on Android, spawn core under dedicated coreUID/coreGID
 	// with Ambient CAP_NET_ADMIN + CAP_NET_BIND_SERVICE so IP_TRANSPARENT TPROXY binds succeed.
-	if os.Geteuid() == 0 && s.coreUID > 0 {
-		attr.Credential = &syscall.Credential{
-			Uid:    uint32(s.coreUID),
-			Gid:    uint32(s.coreGID),
-			Groups: []uint32{uint32(s.coreGID), 3003, 3004},
-		}
-		attr.AmbientCaps = []uintptr{capNetAdmin, capNetBindService}
-	}
-	cmd.SysProcAttr = attr
+	cmd.SysProcAttr = s.dropPrivsAttr(syscall.SIGTERM, []uintptr{capNetAdmin, capNetBindService})
 
 	if err := cmd.Start(); err != nil {
 		_ = stdinR.Close()
@@ -354,38 +385,6 @@ func (s *coreSupervisor) Start(ctx context.Context, compiledYAML []byte) (int, e
 	_ = stdinR.Close()
 
 	exitCh := make(chan error, 1)
-	go func() {
-		err := cmd.Wait()
-		errMsg := ""
-		if err != nil {
-			detail := strings.TrimSpace(coreOut.String())
-			if detail != "" {
-				errMsg = fmt.Sprintf("%v: %s", err, detail)
-			} else {
-				errMsg = err.Error()
-			}
-		}
-		s.mu.Lock()
-		if s.cmd == cmd {
-			s.cmd = nil
-			s.pid = 0
-			if s.stdinW != nil {
-				_ = s.stdinW.Close()
-				s.stdinW = nil
-			}
-			if errMsg != "" {
-				s.lastError = errMsg
-			}
-		}
-		s.mu.Unlock()
-		if errMsg != "" {
-			exitCh <- errors.New(errMsg)
-		} else {
-			exitCh <- err
-		}
-		close(exitCh)
-	}()
-
 	s.mu.Lock()
 	s.cmd = cmd
 	s.pid = cmd.Process.Pid
@@ -394,10 +393,51 @@ func (s *coreSupervisor) Start(ctx context.Context, compiledYAML []byte) (int, e
 	s.exitCh = exitCh
 	s.stdinW = stdinW
 	s.readySession = session
+	s.stopping = false
 	s.mu.Unlock()
 
-	// Wait until core UDS controller socket is ready (up to 8s).
-	deadline := time.Now().Add(8 * time.Second)
+	go func() {
+		err := cmd.Wait()
+		_ = os.Remove(s.coreReadyPath())
+		var exitErr error
+		errMsg := ""
+		if err != nil {
+			detail := strings.TrimSpace(coreOut.String())
+			if detail != "" {
+				errMsg = fmt.Sprintf("%v: %s", err, detail)
+			} else {
+				errMsg = err.Error()
+			}
+			exitErr = errors.New(errMsg)
+		}
+		s.mu.Lock()
+		isCurrent := s.cmd == cmd
+		unexpected := !s.stopping
+		cb := s.onExit
+		if isCurrent {
+			s.cmd = nil
+			s.pid = 0
+			if s.stdinW != nil {
+				_ = s.stdinW.Close()
+				s.stdinW = nil
+			}
+			s.exitCh = nil
+			s.stopping = false
+			if errMsg != "" {
+				s.lastError = errMsg
+			}
+		}
+		s.mu.Unlock()
+		exitCh <- exitErr
+		close(exitCh)
+		if isCurrent && unexpected && cb != nil {
+			cb(exitErr)
+		}
+	}()
+
+	// Wait until core UDS controller socket is ready. Remote providers/geodata can take a
+	// while on first start, so allow up to 25s.
+	deadline := time.Now().Add(25 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
 		case err := <-exitCh:
@@ -419,7 +459,7 @@ func (s *coreSupervisor) Start(ctx context.Context, compiledYAML []byte) (int, e
 	return 0, errors.New("timed out waiting for proxy core controller socket")
 }
 
-func (s *coreSupervisor) Reload(compiledYAML []byte) error {
+func (s *coreSupervisor) Reload(ctx context.Context, compiledYAML []byte) error {
 	s.mu.Lock()
 	cmd := s.cmd
 	s.mu.Unlock()
@@ -430,7 +470,7 @@ func (s *coreSupervisor) Reload(compiledYAML []byte) error {
 	if err := s.ensureCoreHome(); err != nil {
 		return err
 	}
-	// A refresh that produces the same effective configuration must not SIGHUP the core:
+	// A refresh that produces the same effective configuration must not reload the core:
 	// the reload can reset established connections and interrupt active downloads.
 	if existing, err := os.ReadFile(cfgPath); err == nil &&
 		bytes.Equal(bytes.TrimSpace(existing), bytes.TrimSpace(compiledYAML)) {
@@ -442,7 +482,65 @@ func (s *coreSupervisor) Reload(compiledYAML []byte) error {
 	if os.Geteuid() == 0 {
 		_ = os.Chown(cfgPath, s.coreUID, s.coreGID)
 	}
-	return cmd.Process.Signal(syscall.SIGHUP)
+
+	// Reload via Mihomo's UDS controller API (PUT /configs?force=true) instead of SIGHUP,
+	// because this daemon has no CAP_KILL against the core's dedicated UID.
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	payload, err := json.Marshal(map[string]string{"path": cfgPath})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPut, "http://aurora-core.local/configs?force=true", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	transport := &http.Transport{
+		DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(dctx, "unix", s.coreSocketPath())
+		},
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("core reload request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		msg := strings.TrimSpace(string(body))
+		if msg == "" {
+			msg = resp.Status
+		}
+		return fmt.Errorf("core reload failed (HTTP %d): %s", resp.StatusCode, msg)
+	}
+	return nil
+}
+
+func (s *coreSupervisor) Alive() error {
+	s.mu.Lock()
+	cmd := s.cmd
+	exitCh := s.exitCh
+	lastErr := s.lastError
+	s.mu.Unlock()
+	if cmd == nil || cmd.Process == nil || exitCh == nil {
+		if lastErr != "" {
+			return fmt.Errorf("proxy core is not running: %s", lastErr)
+		}
+		return errors.New("proxy core is not running")
+	}
+	select {
+	case <-exitCh:
+		if lastErr != "" {
+			return fmt.Errorf("proxy core exited: %s", lastErr)
+		}
+		return errors.New("proxy core exited")
+	default:
+		return nil
+	}
 }
 
 func (s *coreSupervisor) Stop() error {
@@ -450,16 +548,21 @@ func (s *coreSupervisor) Stop() error {
 	cmd := s.cmd
 	exitCh := s.exitCh
 	stdinW := s.stdinW
-	s.mu.Unlock()
 	if cmd == nil || cmd.Process == nil {
+		s.mu.Unlock()
 		return nil
 	}
+	s.stopping = true
+	s.stdinW = nil
+	s.mu.Unlock()
+
 	// Primary channel: stdin EOF makes the core shut down gracefully. SIGTERM/SIGKILL are
 	// best-effort only, because this daemon has no CAP_KILL against the core's dedicated UID.
 	if stdinW != nil {
 		_ = stdinW.Close()
 	}
 	_ = cmd.Process.Signal(syscall.SIGTERM)
+	var stopErr error
 	select {
 	case <-exitCh:
 	case <-time.After(5 * time.Second):
@@ -467,11 +570,21 @@ func (s *coreSupervisor) Stop() error {
 		select {
 		case <-exitCh:
 		case <-time.After(3 * time.Second):
-			return errors.New("proxy core did not exit after shutdown request")
+			stopErr = errors.New("proxy core did not exit after shutdown request")
 		}
 	}
+	s.mu.Lock()
+	if s.cmd == cmd {
+		s.cmd = nil
+		s.pid = 0
+		s.stdinW = nil
+		s.exitCh = nil
+		s.stopping = false
+	}
+	s.mu.Unlock()
 	_ = os.Remove(s.coreSocketPath())
-	return nil
+	_ = os.Remove(s.coreReadyPath())
+	return stopErr
 }
 
 func (s *coreSupervisor) Status() (running bool, pid int, uptimeSec int64, lastErr string) {

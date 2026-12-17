@@ -35,6 +35,13 @@ func main() {
 	}
 	_, _ = maxprocs.Set(maxprocs.Logger(func(string, ...any) {}))
 
+	// Install defensive resolver guard BEFORE compile/inspect so `--validate` never
+	// hangs trying to download missing Geo/ruleset files over direct internet.
+	net.DefaultResolver.PreferGo = true
+	net.DefaultResolver.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+		return nil, fmt.Errorf("direct net.DefaultResolver dial disallowed in aurora_proxy_core")
+	}
+
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "compile":
@@ -45,12 +52,6 @@ func main() {
 			provider.ConvertMain(os.Args[2:])
 			return
 		}
-	}
-
-	// Mirror Mihomo's defensive resolver guard for runtime execution.
-	net.DefaultResolver.PreferGo = true
-	net.DefaultResolver.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
-		return nil, fmt.Errorf("direct net.DefaultResolver dial disallowed in aurora_proxy_core")
 	}
 
 	var (
@@ -184,6 +185,8 @@ func main() {
 		case <-hupSign:
 			if err := hub.Parse(nil, options...); err != nil {
 				log.Errorln("Reload config error: %s", err.Error())
+			} else if externalControllerUnix != "" {
+				_ = os.Chmod(externalControllerUnix, 0o660)
 			}
 		}
 	}

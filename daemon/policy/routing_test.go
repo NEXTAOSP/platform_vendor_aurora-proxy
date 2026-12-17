@@ -123,6 +123,15 @@ func TestRejectUnsafeRoutingOptions(t *testing.T) {
 	o = testRoutingOptions()
 	o.Bypass = []netip.Prefix{{}}
 	cases = append(cases, o)
+	o = testRoutingOptions()
+	o.Bypass = []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}
+	cases = append(cases, o)
+	o = testRoutingOptions()
+	o.Bypass = []netip.Prefix{netip.MustParsePrefix("::/0")}
+	cases = append(cases, o)
+	o = testRoutingOptions()
+	o.DNSPort = 70000
+	cases = append(cases, o)
 	for _, options := range cases {
 		if _, err := buildRoutingPlan(raw, options); err == nil {
 			t.Fatal("accepted invalid options", options)
@@ -155,5 +164,127 @@ func TestLabelsNeverEnterNetfilter(t *testing.T) {
 	result, _ := json.Marshal(plan)
 	if strings.Contains(string(result), "touch") || strings.Contains(string(result), "owned") {
 		t.Fatal("policy labels must not enter networking commands")
+	}
+}
+
+func TestDNSInterceptionBypassesAndConnmark(t *testing.T) {
+	plan := decodePlan(t, `{"version":1,"mode":"default-direct","rules":[{"uid":10001,"action":"proxy"},{"uid":10003,"action":"block"}]}`, testRoutingOptions())
+	for _, family := range plan.Families {
+		for _, want := range []string{
+			"-A aurora_proxy_out -o aurorazt+ -j RETURN",
+			"-A aurora_proxy_out -m mark --mark 0x20000/0x20000 -j RETURN",
+			"-A aurora_proxy_out -o lo -j RETURN",
+			"-A aurora_proxy_out -p tcp -m connmark --mark 0x10000000/0x10000000 -j CONNMARK --restore-mark --nfmask 0x10000000 --ctmask 0x10000000",
+			"-A aurora_proxy_out -p tcp -m mark --mark 0x10000000/0x10000000 -j CONNMARK --save-mark --nfmask 0x10000000 --ctmask 0x10000000",
+		} {
+			if !strings.Contains(family.Mangle, want) {
+				t.Fatalf("IPv%d mangle missing %q", family.Family, want)
+			}
+		}
+		if strings.Contains(family.Mangle, "addrtype") || strings.Contains(family.Nat, "addrtype") {
+			t.Fatalf("IPv%d plan must not rely on xt_addrtype (absent in GKI kernels)", family.Family)
+		}
+		if family.Family == 4 {
+			if !strings.Contains(family.Mangle, "-A aurora_proxy_out -d 255.255.255.255/32 -j RETURN") {
+				t.Fatal("IPv4 mangle missing 255.255.255.255/32 broadcast bypass")
+			}
+		} else if family.Nat != "" {
+			t.Fatal("IPv6 plan must not emit *nat (CONFIG_IP6_NF_NAT is not set in GKI kernels)")
+		}
+		for _, want := range []string{
+			"-A aurora_proxy_block -o lo -j RETURN",
+			"-A aurora_proxy_block -m owner --uid-owner 1066 -j RETURN",
+			"-A aurora_proxy_block -p tcp --dport 853 -j REJECT",
+		} {
+			if !strings.Contains(family.Filter, want) {
+				t.Fatalf("IPv%d filter missing %q", family.Family, want)
+			}
+		}
+		if family.Family == 4 {
+			for _, want := range []string{
+				"-A aurora_proxy_dns -m owner --uid-owner 1066 -j RETURN",
+				"-A aurora_proxy_dns -o lo -j RETURN",
+				"-A aurora_proxy_dns -o aurorazt+ -j RETURN",
+				"-A aurora_proxy_dns -d 127.0.0.0/8 -j RETURN",
+				"-A aurora_proxy_dns -p udp --dport 53 -j REDIRECT --to-ports 1053",
+				"-A aurora_proxy_dns -p tcp --dport 53 -j REDIRECT --to-ports 1053",
+			} {
+				if !strings.Contains(family.Nat, want) {
+					t.Fatalf("IPv4 nat missing %q", want)
+				}
+			}
+		}
+		// Ensure every emitted rule parses cleanly through canonicalRule.
+		for _, payload := range []string{family.Mangle, family.Filter, family.Nat} {
+			for _, line := range strings.Split(payload, "\n") {
+				if strings.HasPrefix(line, "-A ") {
+					if _, err := canonicalRule(line); err != nil {
+						t.Fatalf("canonicalRule failed for %q: %v", line, err)
+					}
+				}
+			}
+		}
+	}
+
+	// Verify custom DNSPort and opt-out (-1).
+	custom := testRoutingOptions()
+	custom.DNSPort = 5354
+	customPlan := decodePlan(t, `{"version":1,"mode":"default-direct","rules":[]}`, custom)
+	if !strings.Contains(customPlan.Families[0].Nat, "--to-ports 5354") {
+		t.Fatal("custom DNSPort not applied")
+	}
+	disabled := testRoutingOptions()
+	disabled.DNSPort = -1
+	disabledPlan := decodePlan(t, `{"version":1,"mode":"default-direct","rules":[]}`, disabled)
+	if disabledPlan.Families[0].Nat != "" || strings.Contains(disabledPlan.Families[0].Filter, "--dport 853") {
+		t.Fatal("DNSPort=-1 should disable DNS takeover and DoT reject")
+	}
+}
+
+func TestSharedUIDDeduplication(t *testing.T) {
+	// Identical shared-UID rules are deduplicated cleanly.
+	raw := []byte(`{"version":1,"mode":"default-direct","rules":[{"uid":10001,"action":"proxy","label":"pkg.a"},{"uid":10001,"action":"proxy","label":"pkg.b"}]}`)
+	normalized, err := normalize(raw)
+	if err != nil {
+		t.Fatalf("expected shared UID dedup to succeed: %v", err)
+	}
+	var p policy
+	if err := json.Unmarshal(normalized, &p); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Rules) != 1 || p.Rules[0].UID != 10001 || p.Rules[0].Action != "proxy" {
+		t.Fatalf("unexpected deduped rules: %+v", p.Rules)
+	}
+	// Conflicting actions for the same UID must still be rejected.
+	conflict := []byte(`{"version":1,"mode":"default-direct","rules":[{"uid":10001,"action":"proxy"},{"uid":10001,"action":"block"}]}`)
+	if _, err := normalize(conflict); err == nil {
+		t.Fatal("conflicting actions for duplicate UID should be rejected")
+	}
+}
+
+func TestFakeIPTrafficAlwaysReachesCore(t *testing.T) {
+	raw := `{"version":1,"mode":"default-direct","rules":[{"uid":10002,"action":"direct"}]}`
+	plan := decodePlan(t, raw, testRoutingOptions())
+	for _, family := range plan.Families {
+		has := strings.Contains(family.Mangle, "-d 198.18.0.0/15 -p tcp -j MARK --set-xmark "+proxyMark)
+		if family.Family == 4 && !has {
+			t.Fatal("IPv4 fake-ip range must be marked for the core")
+		}
+		if family.Family == 6 && has {
+			t.Fatal("IPv6 plan must not carry the IPv4 fake-ip rule")
+		}
+		if family.Family == 4 {
+			// Must be evaluated before per-app direct exclusions and after the core/exempt returns.
+			if strings.Index(family.Mangle, "198.18.0.0/15") > strings.Index(family.Mangle, "--uid-owner 10002 -j RETURN") {
+				t.Fatal("fake-ip mark must precede per-app direct return")
+			}
+		}
+	}
+	opts := testRoutingOptions()
+	opts.DNSPort = -1
+	for _, family := range decodePlan(t, raw, opts).Families {
+		if strings.Contains(family.Mangle, "198.18.0.0/15") || family.Nat != "" {
+			t.Fatal("core DNS disabled: no fake-ip mark and no DNS redirect expected")
+		}
 	}
 }

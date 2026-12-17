@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import org.auroraaosp.proxy.model.*
 import org.json.JSONArray
@@ -96,7 +97,13 @@ class DaemonClient(private val socketName: String = "aurora_proxy") {
     }
 
     suspend fun start(payload: JSONObject): Result<DaemonStatus> = runCatching {
-        val resp = request("POST", "/v1/start", payload.toString(), timeoutMs = 30_000)
+        val resp = request("POST", "/v1/start", payload.toString(), timeoutMs = 65_000)
+        if (resp.code in 200..299) DaemonStatus.fromJson(JSONObject(resp.body))
+        else error(extractError(resp.body))
+    }
+
+    suspend fun refreshRouting(payload: JSONObject): Result<DaemonStatus> = runCatching {
+        val resp = request("POST", "/v1/routing/refresh", payload.toString(), timeoutMs = 20_000)
         if (resp.code in 200..299) DaemonStatus.fromJson(JSONObject(resp.body))
         else error(extractError(resp.body))
     }
@@ -123,6 +130,43 @@ class DaemonClient(private val socketName: String = "aurora_proxy") {
         val json = runCatching { JSONObject(resp.body) }.getOrElse { JSONObject().put("error", resp.body) }
         if (resp.code in 200..299 && json.optBoolean("valid", false)) json
         else error(json.optString("error", "配置校验失败"))
+    }
+
+    fun parseOfflineProxies(inspectJson: JSONObject): Pair<List<ProxyGroupInfo>, Map<String, ProxyNodeInfo>> {
+        val groups = mutableListOf<ProxyGroupInfo>()
+        val nodes = linkedMapOf<String, ProxyNodeInfo>()
+        val groupArr = inspectJson.optJSONArray("group_details")
+        if (groupArr != null) {
+            for (i in 0 until groupArr.length()) {
+                val g = groupArr.optJSONObject(i) ?: continue
+                val name = g.optString("name", "")
+                if (name.isBlank() || name == "GLOBAL") continue
+                val all = g.optJSONArray("all")?.toStringList().orEmpty()
+                if (all.isNotEmpty()) {
+                    groups += ProxyGroupInfo(
+                        name = name,
+                        type = g.optString("type", "Selector"),
+                        now = all.firstOrNull().orEmpty(),
+                        all = all,
+                    )
+                }
+            }
+        }
+        val nodeArr = inspectJson.optJSONArray("nodes")
+        if (nodeArr != null) {
+            for (i in 0 until nodeArr.length()) {
+                val n = nodeArr.optJSONObject(i) ?: continue
+                val name = n.optString("name", "")
+                if (name.isBlank()) continue
+                nodes[name] = ProxyNodeInfo(
+                    name = name,
+                    type = n.optString("type", ""),
+                    udp = n.optBoolean("udp", false),
+                    delayMs = null,
+                )
+            }
+        }
+        return groups to nodes
     }
 
     suspend fun compilePreview(yaml: String, subscription: Boolean, overrides: JSONObject): Result<String> = runCatching {
@@ -341,7 +385,10 @@ class DaemonClient(private val socketName: String = "aurora_proxy") {
      * /v1/core/memory, /v1/core/logs?level=info) over LocalSocket.
      */
     fun streamWebSocket(path: String): Flow<String> = flow {
-        val sock = openSocket(timeoutMs = 30_000)
+        val sock = openSocket(timeoutMs = 10_000)
+        val closeHandle = currentCoroutineContext().job.invokeOnCompletion {
+            runCatching { sock.close() }
+        }
         try {
             val keyBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
             val wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
@@ -365,21 +412,25 @@ class DaemonClient(private val socketName: String = "aurora_proxy") {
                 if (line.isEmpty()) break
             }
 
+            sock.soTimeout = 0
             while (currentCoroutineContext().isActive) {
                 val frame = readWsTextFrame(input) ?: break
                 emit(frame)
             }
         } finally {
+            closeHandle.dispose()
             runCatching { sock.close() }
         }
     }.flowOn(Dispatchers.IO)
 
     private fun readWsTextFrame(input: InputStream): String? {
+        var messageBuffer: ByteArrayOutputStream? = null
         while (true) {
             val b0 = input.read()
             if (b0 < 0) return null
             val b1 = input.read()
             if (b1 < 0) return null
+            val fin = (b0 and 0x80) != 0
             val opcode = b0 and 0x0F
             val masked = (b1 and 0x80) != 0
             var length = (b1 and 0x7F).toLong()
@@ -407,7 +458,20 @@ class DaemonClient(private val socketName: String = "aurora_proxy") {
             when (opcode) {
                 0x8 -> return null // Close
                 0x9, 0xA -> continue // Ping / Pong
-                0x1, 0x2 -> return String(payload, StandardCharsets.UTF_8)
+                0x1, 0x2 -> {
+                    if (fin) {
+                        return String(payload, StandardCharsets.UTF_8)
+                    }
+                    messageBuffer = ByteArrayOutputStream().apply { write(payload) }
+                }
+                0x0 -> {
+                    val buf = messageBuffer ?: continue
+                    if (buf.size() + payload.size > 2 * 1024 * 1024) return null
+                    buf.write(payload)
+                    if (fin) {
+                        return String(buf.toByteArray(), StandardCharsets.UTF_8)
+                    }
+                }
             }
         }
     }

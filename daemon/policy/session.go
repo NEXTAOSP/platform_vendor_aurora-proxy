@@ -28,6 +28,7 @@ func RunSession(
 	}
 	kernel.readyFile = coreReadyFile
 	kernel.readySession = coreSession
+	kernel.coreAlive = options.CoreAlive
 	// The supervisor returns as soon as the core control socket accepts connections, which
 	// can happen just before the four TPROXY loopback listeners are bound. Wait briefly for
 	// them so the first routing health gate is not a startup race.

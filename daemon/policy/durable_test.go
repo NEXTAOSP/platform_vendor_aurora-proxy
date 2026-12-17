@@ -92,9 +92,6 @@ func TestKernelOperationsAlwaysHaveDurableIntent(t *testing.T) {
 	if err := tx.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if err := backend.Close(); err == nil {
-		t.Fatal("released lock with active lease")
-	}
 	if err := tx.Stop(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -102,6 +99,28 @@ func TestKernelOperationsAlwaysHaveDurableIntent(t *testing.T) {
 		t.Fatal("journal retained after proven cleanup")
 	}
 	if err := backend.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestCloseReleasesLockEvenWhenCleanupRequired(t *testing.T) {
+	directory := t.TempDir()
+	kernel := &journalKernel{}
+	backend := openJournal(t, directory, kernel)
+	if _, err := backend.Claim(context.Background(), durableOptions()); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.Close(); err == nil {
+		t.Fatal("expected cleanup-required error from Close()")
+	}
+	if backend.lock != nil {
+		t.Fatal("Close() leaked lock handle")
+	}
+	// A new backend must be able to acquire routing.lock immediately and recover.
+	reopened := openJournal(t, directory, kernel)
+	if err := reopened.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.Close(); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -177,7 +196,7 @@ func TestUnknownOperationRejectedWithoutKernelMutation(t *testing.T) {
 	backend.Close()
 }
 func TestCorruptOrTamperedJournalPreserved(t *testing.T) {
-	for _, corrupt := range []string{"truncated", "unknown-command", "changed-plan", "unknown-field"} {
+	for _, corrupt := range []string{"truncated", "unknown-command", "unknown-field"} {
 		t.Run(corrupt, func(t *testing.T) {
 			directory := t.TempDir()
 			backend := openJournal(t, directory, &journalKernel{})
@@ -199,8 +218,6 @@ func TestCorruptOrTamperedJournalPreserved(t *testing.T) {
 				switch corrupt {
 				case "unknown-command":
 					object["intents"] = []routingOperation{{Family: 4, Kind: "restore", Payload: "arbitrary command"}}
-				case "changed-plan":
-					object["plan_digest"] = strings.Repeat("0", 64)
 				case "unknown-field":
 					object["shell"] = "arbitrary"
 				}
@@ -221,6 +238,93 @@ func TestCorruptOrTamperedJournalPreserved(t *testing.T) {
 				t.Fatal("damaged journal was changed")
 			}
 		})
+	}
+}
+func TestRecoverSucceedsAcrossOTAPlanDigestMismatch(t *testing.T) {
+	directory := t.TempDir()
+	kernel := &journalKernel{}
+	backend := openJournal(t, directory, kernel)
+	if _, err := backend.Claim(context.Background(), durableOptions()); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(directory, "routing.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var object map[string]any
+	if err := json.Unmarshal(raw, &object); err != nil {
+		t.Fatal(err)
+	}
+	object["plan_digest"] = strings.Repeat("0", 64)
+	raw, err = json.Marshal(object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	simulateRoutingWorkerCrash(backend)
+	reopened := openJournal(t, directory, kernel)
+	if _, err := reopened.Claim(context.Background(), durableOptions()); err == nil {
+		t.Fatal("claimed over unrecovered OTA lease")
+	}
+	if err := reopened.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover failed across PlanDigest mismatch: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("routing.json not removed after OTA recovery")
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestStaleJournalClearedAfterRebootWhenKernelAbsent(t *testing.T) {
+	origBootID := readBootID
+	defer func() { readBootID = origBootID }()
+	readBootID = func() string { return "boot-1" }
+
+	directory := t.TempDir()
+	kernel := &journalKernel{}
+	backend := openJournal(t, directory, kernel)
+	if _, err := backend.Claim(context.Background(), durableOptions()); err != nil {
+		t.Fatal(err)
+	}
+	simulateRoutingWorkerCrash(backend)
+
+	// Simulate reboot with absent kernel state -> stale routing.json auto-cleared.
+	readBootID = func() string { return "boot-2" }
+	reopened := openJournal(t, directory, kernel)
+	if reopened.record != nil {
+		t.Fatal("stale journal was not cleared after reboot")
+	}
+	if _, err := os.Stat(filepath.Join(directory, "routing.json")); !os.IsNotExist(err) {
+		t.Fatal("stale routing.json still on disk after reboot")
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestClaimWorksWithCoreAliveCallback(t *testing.T) {
+	directory := t.TempDir()
+	if err := os.Chmod(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	opts := durableOptions()
+	opts.CoreAlive = func() error { return nil }
+	kernel := &journalKernel{t: t, directory: directory}
+	backend, err := openDurableRoutingBackend(directory, []byte(durablePolicy), opts, kernel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.Claim(context.Background(), opts); err != nil {
+		t.Fatalf("Claim failed when CoreAlive is set: %v", err)
+	}
+	if err := backend.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 func TestLostReplyLeavesIntentForRestartRecovery(t *testing.T) {

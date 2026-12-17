@@ -7,34 +7,47 @@ import android.app.job.JobScheduler
 import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.auroraaosp.proxy.data.DaemonClient
 import org.auroraaosp.proxy.data.ProxyRepository
 import org.json.JSONObject
-import java.util.concurrent.Executors
 
 /** Hourly, network-constrained subscription check. It never stops a running core. */
 class ProfileSyncJobService : JobService() {
-    private val executor = Executors.newSingleThreadExecutor()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var syncJob: Job? = null
 
     override fun onStartJob(params: JobParameters): Boolean {
-        executor.execute {
-            val result = runBlocking { ProfileSync.run(applicationContext) }
-            getSharedPreferences("profile_sync", MODE_PRIVATE).edit()
-                .putString("last_error", result.errors.joinToString("\n"))
-                .putLong("last_run", System.currentTimeMillis())
-                .apply()
-            jobFinished(params, false)
-            executor.shutdown()
+        syncJob?.cancel()
+        syncJob = scope.launch {
+            try {
+                val result = ProfileSync.run(applicationContext)
+                getSharedPreferences("profile_sync", MODE_PRIVATE).edit()
+                    .putString("last_error", result.errors.joinToString("\n"))
+                    .putLong("last_run", System.currentTimeMillis())
+                    .apply()
+            } finally {
+                jobFinished(params, false)
+            }
         }
         return true
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
-        executor.shutdownNow()
+        syncJob?.cancel()
+        syncJob = null
         return true
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
     }
 }
 
@@ -44,7 +57,7 @@ object ProfileSyncScheduler {
 
     fun schedule(context: Context) {
         val scheduler = context.getSystemService(JobScheduler::class.java) ?: return
-        scheduler.cancel(JOB_ID)
+        if (scheduler.getPendingJob(JOB_ID) != null) return
         val job = JobInfo.Builder(JOB_ID, ComponentName(context, ProfileSyncJobService::class.java))
             .setPersisted(true)
             .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
@@ -61,16 +74,24 @@ object ProfileSyncScheduler {
 object ProfileSync {
     data class Result(val updated: Int, val errors: List<String>)
 
+    private data class ProfileMetaUpdate(
+        val lastUpdatedMs: Long,
+        val uploadBytes: Long,
+        val downloadBytes: Long,
+        val totalBytes: Long,
+        val expireEpochSec: Long,
+    )
+
     suspend fun run(context: Context): Result = withContext(Dispatchers.IO) {
         val repo = ProxyRepository(context)
-        var state = repo.loadState()
-        if (state.profiles.isEmpty()) return@withContext Result(0, emptyList())
+        val initialState = repo.loadState()
+        if (initialState.profiles.isEmpty()) return@withContext Result(0, emptyList())
         val daemon = DaemonClient()
         val status = daemon.getStatus()
-        val overrides = state.settings.toDaemonOverrideJson()
+        val overrides = initialState.settings.toDaemonOverrideJson()
         val errors = mutableListOf<String>()
-        var updated = 0
-        for (profile in state.profiles) {
+        val updatedMeta = mutableMapOf<String, ProfileMetaUpdate>()
+        for (profile in initialState.profiles) {
             if (profile.url.isBlank()) continue
             val fetchedResult = repo.fetchSubscription(profile.url)
             if (fetchedResult.isFailure) {
@@ -92,7 +113,7 @@ object ProfileSync {
             val unchanged = oldCompiled != null &&
                 oldCompiled.trim() == validated.getOrThrow().trim()
             if (!unchanged) {
-                val isActiveRunning = status.isRunning && profile.id == state.activeProfileId
+                val isActiveRunning = status.isRunning && profile.id == initialState.activeProfileId
                 if (isActiveRunning) {
                     val req = JSONObject()
                         .put("profile_yaml", fetched.content)
@@ -106,18 +127,32 @@ object ProfileSync {
                 }
                 repo.writeProfileContent(profile.id, fetched.content)
             }
-            state = state.copy(profiles = state.profiles.map {
-                if (it.id == profile.id) it.copy(
-                    lastUpdatedMs = System.currentTimeMillis(),
-                    uploadBytes = fetched.uploadBytes,
-                    downloadBytes = fetched.downloadBytes,
-                    totalBytes = fetched.totalBytes,
-                    expireEpochSec = fetched.expireEpochSec,
-                ) else it
-            })
-            updated++
+            updatedMeta[profile.id] = ProfileMetaUpdate(
+                lastUpdatedMs = System.currentTimeMillis(),
+                uploadBytes = fetched.uploadBytes,
+                downloadBytes = fetched.downloadBytes,
+                totalBytes = fetched.totalBytes,
+                expireEpochSec = fetched.expireEpochSec,
+            )
         }
-        if (updated > 0) repo.saveState(state)
-        Result(updated, errors)
+        if (updatedMeta.isNotEmpty()) {
+            // Atomically re-load latest state and merge ONLY synced profile metadata fields
+            // so concurrent user edits are never clobbered.
+            repo.updateState { latest ->
+                latest.copy(
+                    profiles = latest.profiles.map { p ->
+                        val meta = updatedMeta[p.id] ?: return@map p
+                        p.copy(
+                            lastUpdatedMs = meta.lastUpdatedMs,
+                            uploadBytes = meta.uploadBytes,
+                            downloadBytes = meta.downloadBytes,
+                            totalBytes = meta.totalBytes,
+                            expireEpochSec = meta.expireEpochSec,
+                        )
+                    }
+                )
+            }
+        }
+        Result(updatedMeta.size, errors)
     }
 }

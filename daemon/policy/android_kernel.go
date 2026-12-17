@@ -36,6 +36,38 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 	}
 	return b.Buffer.Write(p)
 }
+type cappedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if remaining := c.limit - c.buf.Len(); remaining > 0 {
+		if len(p) <= remaining {
+			_, _ = c.buf.Write(p)
+		} else {
+			_, _ = c.buf.Write(p[:remaining])
+		}
+	}
+	return len(p), nil
+}
+
+type commandError struct {
+	err    error
+	stderr string
+}
+
+func (e *commandError) Error() string {
+	if e.stderr != "" {
+		return e.err.Error() + ": " + e.stderr
+	}
+	return e.err.Error()
+}
+
+func (e *commandError) Unwrap() error { return e.err }
+
+var errCoreDead = errors.New("proxy core is not alive")
+
 func (systemCommands) Run(ctx context.Context, program string, args []string, input string) ([]byte, error) {
 	switch program {
 	case "/system/bin/ip", "/system/bin/iptables", "/system/bin/ip6tables", "/system/bin/iptables-restore", "/system/bin/ip6tables-restore":
@@ -47,13 +79,17 @@ func (systemCommands) Run(ctx context.Context, program string, args []string, in
 	command := exec.CommandContext(ctx, program, args...)
 	command.Env = []string{"PATH=/system/bin", "ANDROID_ROOT=/system", "ANDROID_DATA=/data"}
 	command.Stdin = strings.NewReader(input)
-	command.Stderr = io.Discard
+	stderr := &cappedBuffer{limit: 4096}
+	command.Stderr = stderr
 	output := &boundedOutput{}
 	command.Stdout = output
 	command.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	command.WaitDelay = 500 * time.Millisecond
 	err := command.Run()
-	return output.Bytes(), err
+	if err != nil {
+		return output.Bytes(), &commandError{err: err, stderr: strings.TrimSpace(stderr.buf.String())}
+	}
+	return output.Bytes(), nil
 }
 
 type imageReservation struct {
@@ -76,6 +112,7 @@ type androidKernel struct {
 	// SELinux policy still denies reading /proc/self/net/{tcp,udp}.
 	readyFile    string
 	readySession string
+	coreAlive    func() error
 	ruleDump     func(context.Context, int) ([]liveRule, error)
 }
 
@@ -164,7 +201,7 @@ func (k *androidKernel) Allocate(ctx context.Context, base routingOptions) (rout
 			return base, err
 		}
 		for _, rule := range rules {
-			if rule.mask&(1<<28) != 0 {
+			if (rule.mark & (1 << 28)) != 0 {
 				return base, errors.New("proxy mark already selected by a kernel rule")
 			}
 			tables[rule.table] = true
@@ -235,7 +272,30 @@ func (k *androidKernel) ip(ctx context.Context, family int, args ...string) ([]b
 }
 func missingRule(err error) bool {
 	var exit *exec.ExitError
-	return errors.As(err, &exit) && exit.ExitCode() == 1
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		return false
+	}
+	var cmdErr *commandError
+	if !errors.As(err, &cmdErr) {
+		return true
+	}
+	msg := strings.ToLower(cmdErr.stderr)
+	if msg == "" {
+		return true
+	}
+	for _, needle := range []string{
+		"no chain/target/match by that name",
+		"bad rule (does a matching rule exist in that chain?)",
+		"does a matching rule exist in that chain",
+		"no such file or directory",
+		"rule does not exist",
+		"chain does not exist",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
 }
 func (k *androidKernel) chain(ctx context.Context, family int, table, name string) ([]string, bool, error) {
 	raw, err := k.iptables(ctx, family, []string{"-t", table, "-S", name})
@@ -290,9 +350,13 @@ func noVPN(rules []liveRule) error {
 	for _, rule := range rules {
 		// Android 17 netd always installs priority 11000 (RULE_PRIORITY_VPN_OVERRIDE_OIF)
 		// for uid 0 on dummy0/wlan0/rmnet_* even when no VPN is active. Active VPN and
-		// lockdown rules occupy priorities 12000..14000 (VPN_OUTPUT_TO_LOCAL, SECURE_VPN,
-		// PROHIBIT_NON_VPN).
-		if rule.priority >= 12000 && rule.priority <= 14000 {
+		// lockdown rules occupy priorities 10000 (VPN_OVERRIDE_SYSTEM), 12000..14000
+		// (VPN_OUTPUT_TO_LOCAL, SECURE_VPN, PROHIBIT_NON_VPN), 24000, 27000, and 28000.
+		if rule.priority == 10000 ||
+			(rule.priority >= 12000 && rule.priority <= 14000) ||
+			rule.priority == 24000 ||
+			rule.priority == 27000 ||
+			rule.priority == 28000 {
 			return errors.New("VPN or lockdown routing is active")
 		}
 	}
@@ -321,7 +385,7 @@ func (k *androidKernel) Vacant(ctx context.Context, options routingOptions, plan
 			return err
 		}
 		for _, rule := range rules {
-			if rule.priority == options.Priority || rule.table == options.Table || rule.mask&(1<<28) != 0 {
+			if rule.priority == options.Priority || rule.table == options.Table || (rule.mark&(1<<28)) != 0 {
 				return errors.New("routing resource conflict")
 			}
 		}
@@ -332,7 +396,13 @@ func (k *androidKernel) Vacant(ctx context.Context, options routingOptions, plan
 		if len(routes) != 0 {
 			return errors.New("routing table already in use")
 		}
-		for _, spec := range [][2]string{{"mangle", outputChain}, {"mangle", inputChain}, {"filter", filterChain}} {
+		chains := [][2]string{{"mangle", outputChain}, {"mangle", inputChain}, {"filter", filterChain}}
+		payloads := []string{family.Mangle, family.Filter}
+		if family.Nat != "" {
+			chains = append(chains, [2]string{"nat", dnsChain})
+			payloads = append(payloads, family.Nat)
+		}
+		for _, spec := range chains {
 			_, exists, err := k.chain(ctx, family.Family, spec[0], spec[1])
 			if err != nil {
 				return err
@@ -342,7 +412,7 @@ func (k *androidKernel) Vacant(ctx context.Context, options routingOptions, plan
 			}
 		}
 		program, _ := iptablesProgram(family.Family, true)
-		for _, payload := range []string{family.Mangle, family.Filter} {
+		for _, payload := range payloads {
 			if _, err := k.commands.Run(ctx, program, []string{"--wait=5", "--noflush", "--test"}, payload); err != nil {
 				return errors.New("kernel cannot validate proxy rules")
 			}
@@ -425,11 +495,21 @@ func canonicalRule(line string) (string, error) {
 		return "", errors.New("invalid owned chain rule")
 	}
 	parts := []string{fields[0], fields[1]}
-	for i := 2; i < len(fields); i += 2 {
-		if i+1 >= len(fields) || !strings.HasPrefix(fields[i], "-") {
+	for i := 2; i < len(fields); {
+		if !strings.HasPrefix(fields[i], "-") {
 			return "", errors.New("unsupported owned chain rule")
 		}
-		key, value := fields[i], fields[i+1]
+		key := fields[i]
+		if key == "--restore-mark" || key == "--save-mark" {
+			parts = append(parts, key)
+			i++
+			continue
+		}
+		if i+1 >= len(fields) {
+			return "", errors.New("unsupported owned chain rule")
+		}
+		value := fields[i+1]
+		i += 2
 		if key == "-m" && (value == "tcp" || value == "udp") {
 			continue
 		}
@@ -439,6 +519,13 @@ func canonicalRule(line string) (string, error) {
 				return "", err
 			}
 			value = fmt.Sprintf("%x/%x", mark, mask)
+		}
+		if key == "--nfmask" || key == "--ctmask" {
+			mask, err := parseNumber(value)
+			if err != nil {
+				return "", err
+			}
+			value = fmt.Sprintf("%x", mask)
 		}
 		if key == "-d" {
 			prefix, err := netip.ParsePrefix(value)
@@ -472,6 +559,9 @@ func (k *androidKernel) restored(ctx context.Context, op routingOperation) (bool
 	if strings.HasPrefix(op.Payload, "*filter\n") {
 		table = "filter"
 		names = []string{filterChain}
+	} else if strings.HasPrefix(op.Payload, "*nat\n") {
+		table = "nat"
+		names = []string{dnsChain}
 	}
 	for _, name := range names {
 		actual, exists, err := k.chain(ctx, op.Family, table, name)
@@ -548,16 +638,37 @@ func (k *androidKernel) Apply(ctx context.Context, op routingOperation) error {
 		}
 		_, err = k.commands.Run(ctx, program, []string{"--wait=5", "--noflush"}, op.Payload)
 		return err
-	case "attach", "detach":
+	case "attach":
 		exists, err := k.hook(ctx, op.Family, op.Args)
 		if err != nil {
 			return err
 		}
-		if (op.Kind == "attach" && exists) || (op.Kind == "detach" && !exists) {
+		if exists {
 			return nil
 		}
 		_, err = k.iptables(ctx, op.Family, op.Args)
 		return err
+	case "detach":
+		for i := 0; i < 16; i++ {
+			exists, err := k.hook(ctx, op.Family, op.Args)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				return nil
+			}
+			if _, err := k.iptables(ctx, op.Family, op.Args); err != nil && !missingRule(err) {
+				return err
+			}
+		}
+		exists, err := k.hook(ctx, op.Family, op.Args)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return errors.New("proxy hook remains after repeated detach")
+		}
+		return nil
 	case "route-add", "route-remove":
 		exists, err := k.routeExists(ctx, op)
 		if err != nil {
@@ -586,7 +697,11 @@ func (k *androidKernel) Absent(ctx context.Context, options routingOptions, plan
 				return errors.New("proxy hook remains or cannot be verified")
 			}
 		}
-		for _, spec := range [][2]string{{"mangle", outputChain}, {"mangle", inputChain}, {"filter", filterChain}} {
+		chains := [][2]string{{"mangle", outputChain}, {"mangle", inputChain}, {"filter", filterChain}}
+		if family.Nat != "" {
+			chains = append(chains, [2]string{"nat", dnsChain})
+		}
+		for _, spec := range chains {
 			_, exists, err := k.chain(ctx, family.Family, spec[0], spec[1])
 			if err != nil || exists {
 				return errors.New("proxy chain remains or cannot be verified")
@@ -597,7 +712,7 @@ func (k *androidKernel) Absent(ctx context.Context, options routingOptions, plan
 			return err
 		}
 		for _, rule := range rules {
-			if rule.priority == options.Priority || rule.table == options.Table || rule.mask&(1<<28) != 0 {
+			if rule.priority == options.Priority || rule.table == options.Table || (rule.mark&(1<<28)) != 0 {
 				return errors.New("reserved policy rule remains")
 			}
 		}
@@ -643,8 +758,13 @@ func processStart(pid int) (string, error) {
 	return fields[19], nil
 }
 func (k *androidKernel) coreHealthy(uid int) error {
+	if k.coreAlive != nil {
+		if err := k.coreAlive(); err != nil {
+			return fmt.Errorf("%w: %v", errCoreDead, err)
+		}
+	}
 	if uid <= 0 || k.corePID <= 1 {
-		return errors.New("invalid proxy core identity")
+		return fmt.Errorf("%w: invalid proxy core identity", errCoreDead)
 	}
 	// Do not probe with kill(pid, 0): the core runs under a dedicated UID and this daemon
 	// has no CAP_KILL, so that check always fails with EPERM. The UID-owned loopback
@@ -652,7 +772,7 @@ func (k *androidKernel) coreHealthy(uid int) error {
 	if k.coreStart != "" {
 		start, err := processStart(k.corePID)
 		if err != nil || start != k.coreStart {
-			return errors.New("proxy core identity changed")
+			return fmt.Errorf("%w: proxy core identity changed", errCoreDead)
 		}
 	}
 	if err := k.verifyCoreListeners(uid); err != nil {
@@ -692,7 +812,7 @@ func (k *androidKernel) verifyCoreListeners(uid int) error {
 			}
 		}
 		if !found {
-			return errors.New("dedicated core is missing a required loopback TCP/UDP listener")
+			return fmt.Errorf("%w: dedicated core is missing a required loopback TCP/UDP listener", errCoreDead)
 		}
 	}
 	return nil

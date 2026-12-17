@@ -15,6 +15,7 @@ type fakeRoutingBackend struct {
 	states      []string
 	healthCalls int
 	onHealth    func(int)
+	healthErr   func(int) error
 	failHealth  int
 	failClaim   bool
 	failRelease bool
@@ -37,8 +38,14 @@ func (b *fakeRoutingBackend) Healthy(ctx context.Context, lease routingLease) er
 	if b.onHealth != nil {
 		b.onHealth(b.healthCalls)
 	}
-	if ctx.Err() != nil || b.healthCalls == b.failHealth {
-		return errors.New("core not ready")
+	if b.healthErr != nil {
+		return b.healthErr(b.healthCalls)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if b.healthCalls == b.failHealth {
+		return errCoreDead
 	}
 	return nil
 }
@@ -102,11 +109,11 @@ func TestTransactionPreparesBothFamiliesBeforeAttaching(t *testing.T) {
 			}
 			prepared[op.Family]++
 		case "attach":
-			if prepared[4] != 4 || prepared[6] != 4 {
+			if prepared[4] != 5 || prepared[6] != 4 {
 				t.Fatal("hook before both families prepared")
 			}
 			if isOutputMarkHook(op.Args) {
-				if inputHooks[4] != 2 || inputHooks[6] != 2 {
+				if inputHooks[4] != 3 || inputHooks[6] != 2 {
 					t.Fatal("output marking before block/input hooks")
 				}
 				marking = true
@@ -416,5 +423,38 @@ func TestUserCancellationDuringHealthProbeIsAnOrderlyStop(t *testing.T) {
 	}
 	if tx.State() != "stopped" {
 		t.Fatal(tx.State())
+	}
+}
+
+func TestMonitorToleratesTransientHealthErrors(t *testing.T) {
+	b := &fakeRoutingBackend{}
+	tx := transaction(t, b)
+	if err := tx.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// 2 transient failures, then 1 healthy check (resets counter), then 3 consecutive transient failures -> teardown.
+	b.healthErr = func(call int) error {
+		switch call {
+		case 4, 5:
+			return errors.New("transient netlink blip")
+		case 6:
+			return nil
+		case 7, 8, 9:
+			return errors.New("persistent transient error")
+		}
+		return nil
+	}
+	ticks := make(chan time.Time, 6)
+	for i := 0; i < 6; i++ {
+		ticks <- time.Now()
+	}
+	if err := tx.monitor(context.Background(), ticks); err == nil {
+		t.Fatal("expected teardown after 3 consecutive transient errors")
+	}
+	if b.healthCalls != 9 {
+		t.Fatalf("expected 9 total health checks (3 start + 6 monitor), got %d", b.healthCalls)
+	}
+	if tx.State() != "stopped" || stateCount(b, "release") != 1 {
+		t.Fatal("monitor did not clean up after 3 consecutive transient errors")
 	}
 }

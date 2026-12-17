@@ -15,6 +15,7 @@ const (
 	maxPolicyBytes        = 256 * 1024
 	DefaultCoreExecutable = "/system_ext/bin/aurora_proxy_core"
 	ProxyPort             = 17893
+	DefaultDNSPort        = 1053
 )
 
 type policy struct {
@@ -83,7 +84,8 @@ func normalize(raw []byte) ([]byte, error) {
 	if len(input.Rules) > 4096 {
 		return nil, errors.New("too many routing rules")
 	}
-	seen := make(map[int]bool, len(input.Rules))
+	seen := make(map[int]int, len(input.Rules))
+	deduped := make([]rule, 0, len(input.Rules))
 	for _, entry := range input.Rules {
 		if entry.UID < 0 || entry.UID > 1<<31-1 {
 			return nil, errors.New("routing rule has an invalid uid")
@@ -94,12 +96,19 @@ func normalize(raw []byte) ([]byte, error) {
 		if entry.Label != "" && (len(entry.Label) > 256 || !isPrintable(entry.Label)) {
 			return nil, errors.New("routing rule has an invalid label")
 		}
-		if seen[entry.UID] {
-			return nil, errors.New("routing rules contain a duplicate uid")
+		if idx, exists := seen[entry.UID]; exists {
+			if deduped[idx].Action != entry.Action {
+				return nil, errors.New("routing rules contain conflicting actions for duplicate uid")
+			}
+			if deduped[idx].Label == "" && entry.Label != "" {
+				deduped[idx].Label = entry.Label
+			}
+			continue
 		}
-		seen[entry.UID] = true
+		seen[entry.UID] = len(deduped)
+		deduped = append(deduped, entry)
 	}
-	output := policy{Version: 1, Mode: input.Mode, Rules: append([]rule(nil), input.Rules...)}
+	output := policy{Version: 1, Mode: input.Mode, Rules: deduped}
 	sort.SliceStable(output.Rules, func(i, j int) bool {
 		return output.Rules[i].UID < output.Rules[j].UID
 	})
@@ -148,20 +157,41 @@ func ProbeCapabilities(ctx context.Context) Capabilities {
 	if _, err := os.Stat("/proc/net/ip6_tables_names"); err == nil {
 		caps.HasIPv6Tables = true
 	}
-	// If /proc/net/ip_tables_* is unreadable (e.g. nftables-compat or restricted procfs),
-	// fall back to read-only check on /system/bin/iptables presence when running on Android.
-	if !caps.HasTProxy || !caps.HasOwnerMatch {
-		if _, err := os.Stat("/system/bin/iptables"); err == nil {
-			cmd := systemCommands{}
-			if _, err := cmd.Run(ctx, "/system/bin/iptables", []string{"-t", "mangle", "-L", "-n"}, ""); err == nil {
-				// Basic mangle table works; TPROXY/owner support will still be enforced at commit time.
-				if !caps.HasOwnerMatch {
-					caps.Diagnostic = "procfs netfilter match list unavailable; will verify at activation"
+	// If /proc/net/ip_tables_* is unreadable or incomplete (e.g. nftables-compat or
+	// restricted procfs), fall back to read-only --noflush --test probes via
+	// iptables-restore / ip6tables-restore.
+	cmd := systemCommands{}
+	if !caps.HasTProxy || !caps.HasOwnerMatch || !caps.HasSocketMatch {
+		if _, err := os.Stat("/system/bin/iptables-restore"); err == nil {
+			if !caps.HasTProxy {
+				payload := "*mangle\n:aurora_probe_tproxy - [0:0]\n-A aurora_probe_tproxy -p tcp -j TPROXY --on-ip 127.0.0.1 --on-port 17893 --tproxy-mark 0x10000000/0x10000000\nCOMMIT\n"
+				if _, err := cmd.Run(ctx, "/system/bin/iptables-restore", []string{"--wait=5", "--noflush", "--test"}, payload); err == nil {
+					caps.HasTProxy = true
+				}
+			}
+			if !caps.HasOwnerMatch {
+				payload := "*mangle\n:aurora_probe_owner - [0:0]\n-A aurora_probe_owner -m owner --uid-owner 1000 -j RETURN\nCOMMIT\n"
+				if _, err := cmd.Run(ctx, "/system/bin/iptables-restore", []string{"--wait=5", "--noflush", "--test"}, payload); err == nil {
+					caps.HasOwnerMatch = true
+				}
+			}
+			if !caps.HasSocketMatch {
+				payload := "*mangle\n:aurora_probe_socket - [0:0]\n-A aurora_probe_socket -m socket -j RETURN\nCOMMIT\n"
+				if _, err := cmd.Run(ctx, "/system/bin/iptables-restore", []string{"--wait=5", "--noflush", "--test"}, payload); err == nil {
+					caps.HasSocketMatch = true
 				}
 			}
 		}
 	}
-	caps.StealthModeReady = caps.ReservationInstalled && caps.HasTProxy && caps.HasOwnerMatch
+	if !caps.HasIPv6Tables {
+		if _, err := os.Stat("/system/bin/ip6tables-restore"); err == nil {
+			payload := "*mangle\n:aurora_probe_v6 - [0:0]\n-A aurora_probe_v6 -p tcp -j TPROXY --on-ip ::1 --on-port 17893 --tproxy-mark 0x10000000/0x10000000\nCOMMIT\n"
+			if _, err := cmd.Run(ctx, "/system/bin/ip6tables-restore", []string{"--wait=5", "--noflush", "--test"}, payload); err == nil {
+				caps.HasIPv6Tables = true
+			}
+		}
+	}
+	caps.StealthModeReady = caps.ReservationInstalled && caps.HasTProxy && caps.HasOwnerMatch && caps.HasIPv6Tables
 	if !caps.StealthModeReady && caps.Diagnostic == "" {
 		var missing []string
 		if !caps.ReservationInstalled {
@@ -172,6 +202,9 @@ func ProbeCapabilities(ctx context.Context) Capabilities {
 		}
 		if !caps.HasOwnerMatch {
 			missing = append(missing, "xt_owner")
+		}
+		if !caps.HasIPv6Tables {
+			missing = append(missing, "ip6tables")
 		}
 		caps.Diagnostic = "missing: " + strings.Join(missing, ", ")
 	}

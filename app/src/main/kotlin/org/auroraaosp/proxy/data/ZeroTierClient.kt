@@ -46,9 +46,7 @@ class ZeroTierClient {
         }
         runCatching {
             val state = svc.state
-            val lastErr = runCatching {
-                svc.javaClass.getMethod("getLastError").invoke(svc) as? Int ?: 0
-            }.getOrDefault(0)
+            val lastErr = if (state == IZeroTierSystem.FAILED) 1 else 0
             val nodeIdRaw = svc.nodeId
             val nodeHex = if (nodeIdRaw != 0L) {
                 java.lang.Long.toUnsignedString(nodeIdRaw, 16).padStart(10, '0')
@@ -168,14 +166,16 @@ class ZeroTierClient {
             if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isAnyLocalAddress) continue
             val host = addr.hostAddress?.substringBefore('%') ?: continue
             val prefix = ifAddr.networkPrefixLength.toInt()
+            val maxBits = addr.address.size * 8
+            if (prefix !in 1..maxBits) continue
             when (addr) {
                 is Inet4Address -> {
                     v4 += "$host/$prefix"
-                    cidrs += maskCidr(addr, prefix)
+                    maskCidr(addr, prefix).takeIf { it.isNotBlank() }?.let { cidrs += it }
                 }
                 is Inet6Address -> {
                     v6 += "$host/$prefix"
-                    cidrs += maskCidr(addr, prefix)
+                    maskCidr(addr, prefix).takeIf { it.isNotBlank() }?.let { cidrs += it }
                 }
             }
         }

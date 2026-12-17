@@ -83,6 +83,7 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
 
     private var streamJobs: List<Job> = emptyList()
     private var pollJob: Job? = null
+    private var inForeground: Boolean = false
 
     init {
         // 1. Observe system Prism theme pack (defaults to BaselineMd3eArchetype when null).
@@ -104,10 +105,11 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
                     zeroTier = persisted.zeroTier,
                 )
             }
-            val backgroundSyncError = app.getSharedPreferences("profile_sync", android.content.Context.MODE_PRIVATE)
-                .getString("last_error", "").orEmpty()
+            val syncPrefs = app.getSharedPreferences("profile_sync", Context.MODE_PRIVATE)
+            val backgroundSyncError = syncPrefs.getString("last_error", "").orEmpty()
             if (backgroundSyncError.isNotBlank()) {
                 showToast("后台订阅同步失败：\n$backgroundSyncError")
+                syncPrefs.edit().remove("last_error").apply()
             }
             refreshInstalledApps()
             refreshDaemonStatus(syncRuntime = true)
@@ -115,16 +117,29 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
             _state.update { it.copy(account = accountStore.snapshot()) }
             restoreAccountConfigQuietly()
         }
-        // 3. Periodic status & connections polling.
-        pollJob = viewModelScope.launch {
-            while (isActive) {
-                delay(2_500)
-                refreshDaemonStatus(syncRuntime = false)
-                refreshZeroTierStatus()
-                if (_state.value.status.isRunning) {
-                    refreshConnectionsQuiet()
+    }
+
+    fun onForegroundChanged(foreground: Boolean) {
+        if (inForeground == foreground) return
+        inForeground = foreground
+        if (foreground) {
+            pollJob?.cancel()
+            pollJob = viewModelScope.launch {
+                while (isActive && inForeground) {
+                    delay(2_500)
+                    refreshDaemonStatus(syncRuntime = false)
+                    refreshZeroTierStatus()
+                    if (_state.value.status.isRunning) {
+                        refreshConnectionsQuiet()
+                    }
                 }
             }
+            refreshDaemonStatus(syncRuntime = true)
+            refreshZeroTierStatus()
+        } else {
+            pollJob?.cancel()
+            pollJob = null
+            stopCoreStreams(resetUi = false)
         }
     }
 
@@ -162,74 +177,101 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
             val status = daemon.getStatus()
             val wasRunning = _state.value.status.isRunning
             _state.update { it.copy(status = status) }
-            if (status.isRunning && (!wasRunning || syncRuntime)) {
-                startCoreStreams()
+            if (status.isRunning && (!wasRunning || syncRuntime || (inForeground && streamJobs.isEmpty()))) {
+                if (inForeground) {
+                    startCoreStreams()
+                }
                 refreshProxies()
                 refreshRulesAndProviders()
                 refreshConnectionsQuiet()
-            } else if (!status.isRunning && wasRunning) {
-                stopCoreStreams()
+            } else if (!status.isRunning) {
+                if (wasRunning) {
+                    stopCoreStreams(resetUi = false)
+                }
+                if (_state.value.groups.isEmpty() || wasRunning) {
+                    loadOfflineProxies()
+                }
+            }
+        }
+    }
+
+    private fun launchReconnectingStream(path: String, onMessage: (String) -> Unit): Job {
+        return viewModelScope.launch {
+            var backoffMs = 1_000L
+            while (isActive && inForeground && _state.value.status.isRunning) {
+                var receivedAny = false
+                daemon.streamWebSocket(path)
+                    .catch { /* socket closed or interrupted; reconnect with backoff */ }
+                    .collect { msg ->
+                        receivedAny = true
+                        backoffMs = 1_000L
+                        onMessage(msg)
+                    }
+                if (!isActive || !inForeground || !_state.value.status.isRunning) break
+                if (receivedAny) {
+                    delay(1_000L)
+                } else {
+                    delay(backoffMs)
+                    backoffMs = (backoffMs * 2).coerceAtMost(15_000L)
+                }
             }
         }
     }
 
     private fun startCoreStreams() {
-        stopCoreStreams()
-        val trafficJob = viewModelScope.launch {
-            daemon.streamWebSocket("/v1/core/traffic")
-                .catch { /* socket closed when core stops */ }
-                .collect { msg ->
-                    runCatching {
-                        val o = JSONObject(msg)
-                        val sample = TrafficSample(o.optLong("up", 0L), o.optLong("down", 0L))
-                        _state.update { s ->
-                            val next = (s.trafficHistory + sample).takeLast(48)
-                            s.copy(trafficHistory = next)
-                        }
-                    }
+        if (!inForeground) return
+        stopCoreStreams(resetUi = false)
+        val trafficJob = launchReconnectingStream("/v1/core/traffic") { msg ->
+            runCatching {
+                val o = JSONObject(msg)
+                val sample = TrafficSample(o.optLong("up", 0L), o.optLong("down", 0L))
+                _state.update { s ->
+                    val next = (s.trafficHistory + sample).takeLast(48)
+                    s.copy(trafficHistory = next)
                 }
+            }
         }
-        val memoryJob = viewModelScope.launch {
-            daemon.streamWebSocket("/v1/core/memory")
-                .catch { }
-                .collect { msg ->
-                    runCatching {
-                        val mem = JSONObject(msg).optLong("inuse", 0L)
-                        _state.update { it.copy(memoryBytes = mem) }
-                    }
-                }
+        val memoryJob = launchReconnectingStream("/v1/core/memory") { msg ->
+            runCatching {
+                val mem = JSONObject(msg).optLong("inuse", 0L)
+                _state.update { it.copy(memoryBytes = mem) }
+            }
         }
         val logLevel = _state.value.settings.logLevel.ifBlank { "info" }
-        val logsJob = viewModelScope.launch {
-            daemon.streamWebSocket("/v1/core/logs?level=$logLevel")
-                .catch { }
-                .collect { msg ->
-                    runCatching {
-                        val o = JSONObject(msg)
-                        val entry = LogLine(
-                            timestamp = System.currentTimeMillis(),
-                            level = o.optString("type", "info"),
-                            payload = o.optString("payload", msg),
-                        )
-                        _state.update { s ->
-                            s.copy(logs = (s.logs + entry).takeLast(400))
-                        }
-                    }
+        val logsJob = launchReconnectingStream("/v1/core/logs?level=$logLevel") { msg ->
+            runCatching {
+                val o = JSONObject(msg)
+                val entry = LogLine(
+                    timestamp = System.currentTimeMillis(),
+                    level = o.optString("type", "info"),
+                    payload = o.optString("payload", msg),
+                )
+                _state.update { s ->
+                    s.copy(logs = (s.logs + entry).takeLast(400))
                 }
+            }
         }
         streamJobs = listOf(trafficJob, memoryJob, logsJob)
     }
 
-    private fun stopCoreStreams() {
+    private fun stopCoreStreams(resetUi: Boolean = true) {
         streamJobs.forEach { it.cancel() }
         streamJobs = emptyList()
-        _state.update {
-            it.copy(
-                trafficHistory = List(36) { TrafficSample(0L, 0L) },
-                memoryBytes = 0L,
-                connections = emptyList(),
-            )
+        if (resetUi) {
+            _state.update {
+                it.copy(
+                    trafficHistory = List(36) { TrafficSample(0L, 0L) },
+                    memoryBytes = 0L,
+                    connections = emptyList(),
+                )
+            }
         }
+    }
+
+    private fun formatToastWithWarnings(base: String, warnings: List<String>): String {
+        if (warnings.isEmpty()) return base
+        val suffix = warnings.take(2).joinToString("；")
+        return "$base（提示：$suffix）"
     }
 
     fun toggleProxy() {
@@ -240,7 +282,7 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
                 if (_state.value.status.isRunning) {
                     daemon.stop()
                         .onSuccess { st ->
-                            stopCoreStreams()
+                            stopCoreStreams(resetUi = true)
                             _state.update { it.copy(status = st, toast = "系统透明代理已关闭") }
                         }
                         .onFailure { e -> showToast("关闭失败：${e.message}") }
@@ -250,11 +292,16 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
                         repo.buildStartRequestPayload(persisted, resolver)
                     }
                     payload.onFailure { e -> showToast(e.message ?: "无法构建启动参数") }
-                        .onSuccess { json ->
-                            daemon.start(json)
+                        .onSuccess { res ->
+                            daemon.start(res.payload)
                                 .onSuccess { st ->
-                                    _state.update { it.copy(status = st, toast = "无感透明代理已启动") }
-                                    startCoreStreams()
+                                    _state.update {
+                                        it.copy(
+                                            status = st,
+                                            toast = formatToastWithWarnings("无感透明代理已启动", res.warnings),
+                                        )
+                                    }
+                                    if (inForeground) startCoreStreams()
                                     refreshProxies()
                                     refreshRulesAndProviders()
                                 }
@@ -280,13 +327,40 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
 
     fun refreshProxies() {
         viewModelScope.launch {
-            daemon.getProxies().onSuccess { (groups, nodes) ->
-                _state.update { s ->
-                    val chosen = s.selectedGroupName.takeIf { name -> groups.any { it.name == name } }
-                        ?: groups.firstOrNull()?.name.orEmpty()
-                    s.copy(groups = groups, nodes = nodes, selectedGroupName = chosen)
+            daemon.getProxies()
+                .onSuccess { (groups, nodes) ->
+                    _state.update { s ->
+                        val chosen = s.selectedGroupName.takeIf { name -> groups.any { it.name == name } }
+                            ?: groups.firstOrNull()?.name.orEmpty()
+                        s.copy(groups = groups, nodes = nodes, selectedGroupName = chosen)
+                    }
                 }
-            }
+                .onFailure {
+                    if (!_state.value.status.isRunning) {
+                        loadOfflineProxies()
+                    }
+                }
+        }
+    }
+
+    fun loadOfflineProxies() {
+        val activeId = _state.value.activeProfileId
+        if (activeId.isBlank()) return
+        val profile = _state.value.profiles.find { it.id == activeId }
+        viewModelScope.launch {
+            val yaml = withContext(Dispatchers.IO) { repo.readProfileContent(activeId) }
+            if (yaml.isBlank()) return@launch
+            daemon.inspectProfile(yaml, profile?.isSubscription == true)
+                .onSuccess { json ->
+                    val (groups, nodes) = daemon.parseOfflineProxies(json)
+                    if (groups.isNotEmpty() || nodes.isNotEmpty()) {
+                        _state.update { s ->
+                            val chosen = s.selectedGroupName.takeIf { name -> groups.any { it.name == name } }
+                                ?: groups.firstOrNull()?.name.orEmpty()
+                            s.copy(groups = groups, nodes = nodes, selectedGroupName = chosen)
+                        }
+                    }
+                }
         }
     }
 
@@ -500,18 +574,18 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
             try {
                 val result = withContext(Dispatchers.IO) { ProfileSync.run(app) }
                 val persisted = withContext(Dispatchers.IO) { repo.loadState() }
+                val toastMsg = if (result.errors.isEmpty()) {
+                    "已同步 ${result.updated} 个配置"
+                } else {
+                    "同步完成 ${result.updated} 个；失败 ${result.errors.size} 个（已保留旧配置）：${result.errors.first()}"
+                }
                 _state.update { s ->
                     s.copy(
                         profiles = persisted.profiles,
                         activeProfileId = persisted.activeProfileId,
-                        toast = if (result.errors.isEmpty()) {
-                            "已同步 ${result.updated} 个配置"
-                        } else {
-                            "同步完成 ${result.updated} 个；失败 ${result.errors.size} 个，已保留旧配置"
-                        },
+                        toast = toastMsg,
                     )
                 }
-                if (result.errors.isNotEmpty()) showToast(result.errors.first())
                 if (_state.value.status.isRunning) {
                     refreshProxies()
                     refreshRulesAndProviders()
@@ -531,23 +605,80 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteProfile(id: String) {
-        viewModelScope.launch(Dispatchers.IO) { repo.deleteProfileContent(id) }
+        val wasActive = _state.value.activeProfileId == id
+        val wasRunning = _state.value.status.isRunning
+        var nextActive = ""
         _state.update { s ->
             val remaining = s.profiles.filterNot { it.id == id }
-            val nextActive = if (s.activeProfileId == id) remaining.firstOrNull()?.id.orEmpty() else s.activeProfileId
+            nextActive = if (s.activeProfileId == id) remaining.firstOrNull()?.id.orEmpty() else s.activeProfileId
             s.copy(profiles = remaining, activeProfileId = nextActive, toast = "已删除配置")
         }
         persistCurrent()
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { repo.deleteProfileContent(id) }
+            if (wasActive && wasRunning) {
+                if (nextActive.isBlank()) {
+                    daemon.stop()
+                        .onSuccess { st ->
+                            stopCoreStreams(resetUi = true)
+                            _state.update { it.copy(status = st, toast = "已删除当前配置并停止代理") }
+                        }
+                        .onFailure { e -> showToast("已删除配置，但停止代理失败：${e.message}") }
+                } else {
+                    reloadRunningCore()
+                }
+            }
+        }
     }
 
-    fun readProfileText(id: String): String = repo.readProfileContent(id)
+    suspend fun readProfileText(id: String): String = withContext(Dispatchers.IO) {
+        repo.readProfileContent(id)
+    }
 
     fun saveProfileText(id: String, content: String) {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { repo.writeProfileContent(id, content) }
-            showToast("配置已保存")
-            if (_state.value.status.isRunning && _state.value.activeProfileId == id) {
-                reloadRunningCore()
+            _state.update { it.copy(busy = true) }
+            try {
+                val overrides = _state.value.settings.toDaemonOverrideJson()
+                val validated = daemon.compilePreview(content, false, overrides)
+                if (validated.isFailure) {
+                    showToast("配置校验失败，未保存：${validated.exceptionOrNull()?.message}")
+                    return@launch
+                }
+                val oldContent = withContext(Dispatchers.IO) { repo.readProfileContent(id) }
+                withContext(Dispatchers.IO) { repo.writeProfileContent(id, content) }
+                if (_state.value.status.isRunning && _state.value.activeProfileId == id) {
+                    val req = JSONObject()
+                        .put("profile_yaml", content)
+                        .put("subscription", false)
+                        .put("overrides", overrides)
+                    val reload = daemon.reload(req)
+                    if (reload.isFailure) {
+                        withContext(Dispatchers.IO) { repo.writeProfileContent(id, oldContent) }
+                        showToast("热重载失败，已恢复旧配置：${reload.exceptionOrNull()?.message}")
+                        return@launch
+                    }
+                    refreshProxies()
+                    refreshRulesAndProviders()
+                }
+                val summary = daemon.inspectProfile(content, false).getOrNull()
+                if (summary != null) {
+                    _state.update { s ->
+                        s.copy(
+                            profiles = s.profiles.map { p ->
+                                if (p.id == id) p.copy(
+                                    proxyCount = summary.optInt("proxy_count", p.proxyCount),
+                                    groupCount = summary.optInt("group_count", p.groupCount),
+                                    ruleCount = summary.optInt("rule_count", p.ruleCount),
+                                ) else p
+                            },
+                        )
+                    }
+                    persistCurrent()
+                }
+                showToast("配置已保存")
+            } finally {
+                _state.update { it.copy(busy = false) }
             }
         }
     }
@@ -567,10 +698,20 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun updateSettings(reloadCore: Boolean = true, transform: (FlClashSettings) -> FlClashSettings) {
-        _state.update { it.copy(settings = transform(it.settings)) }
+        var bypassChanged = false
+        _state.update { s ->
+            val next = transform(s.settings)
+            bypassChanged = next.bypassLan != s.settings.bypassLan ||
+                next.customBypassCidrs != s.settings.customBypassCidrs
+            s.copy(settings = next)
+        }
         persistCurrent()
-        if (reloadCore && _state.value.status.isRunning) {
-            reloadRunningCore()
+        if (_state.value.status.isRunning) {
+            if (bypassChanged) {
+                refreshDaemonRoutingQuietly()
+            } else if (reloadCore) {
+                reloadRunningCore()
+            }
         }
     }
 
@@ -599,15 +740,34 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
                 val payload = withContext(Dispatchers.IO) {
                     repo.buildStartRequestPayload(currentPersisted(), resolver)
                 }
-                payload.onSuccess { json ->
-                    daemon.start(json)
+                payload.onSuccess { res ->
+                    daemon.start(res.payload)
                         .onSuccess { st ->
-                            _state.update { it.copy(status = st, toast = "分应用透明路由已刷新生效") }
+                            _state.update {
+                                it.copy(
+                                    status = st,
+                                    toast = formatToastWithWarnings("分应用透明路由已刷新生效", res.warnings),
+                                )
+                            }
                         }
                         .onFailure { showToast("应用策略失败：${it.message}") }
                 }.onFailure { showToast(it.message ?: "策略解析失败") }
             } finally {
                 _state.update { it.copy(busy = false) }
+            }
+        }
+    }
+
+    private fun refreshDaemonRoutingQuietly() {
+        if (!_state.value.status.isRunning) return
+        viewModelScope.launch {
+            val payload = withContext(Dispatchers.IO) {
+                repo.buildStartRequestPayload(currentPersisted(), resolver)
+            }
+            payload.onSuccess { res ->
+                daemon.refreshRouting(res.payload).onSuccess { st ->
+                    _state.update { it.copy(status = st) }
+                }
             }
         }
     }
@@ -724,7 +884,9 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
         persistCurrent()
     }
 
-    fun exportBackupJson(): String = repo.exportBackupJson(currentPersisted())
+    suspend fun exportBackupJson(): String = withContext(Dispatchers.IO) {
+        repo.exportBackupJson(currentPersisted())
+    }
 
     fun importBackupJson(raw: String) {
         viewModelScope.launch {
@@ -791,9 +953,17 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
 
     fun refreshZeroTierStatus() {
         viewModelScope.launch {
+            val prevStatus = _state.value.zeroTierStatus
             val activeId = _state.value.zeroTier.activeNetworkId
             val status = zeroTierClient.getStatus(activeId)
             _state.update { it.copy(zeroTierStatus = status) }
+            if (prevStatus.serviceAvailable &&
+                status.bypassCidrs != prevStatus.bypassCidrs &&
+                _state.value.status.isRunning &&
+                _state.value.zeroTier.autoBypassInProxy
+            ) {
+                refreshDaemonRoutingQuietly()
+            }
         }
     }
 
@@ -895,8 +1065,16 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun updateZeroTierSettings(transform: (ZeroTierSettings) -> ZeroTierSettings) {
-        _state.update { it.copy(zeroTier = transform(it.zeroTier)) }
+        var autoBypassChanged = false
+        _state.update { s ->
+            val next = transform(s.zeroTier)
+            autoBypassChanged = next.autoBypassInProxy != s.zeroTier.autoBypassInProxy
+            s.copy(zeroTier = next)
+        }
         persistCurrent()
+        if (autoBypassChanged && _state.value.status.isRunning) {
+            refreshDaemonRoutingQuietly()
+        }
     }
 
     fun probeZeroTierRoute(ip: String) {
@@ -942,7 +1120,15 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
     private fun restoreAccountConfigQuietly() {
         val config = accountStore.config ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { accountClient.restore(config) }
+            val status = zeroTierClient.getStatus(config.networkId)
+            val alreadyOnExpected = status.serviceAvailable &&
+                (status.stateCode == 2 || status.stateCode == 1) &&
+                (config.nodeId.isBlank() || status.nodeIdHex.equals(config.nodeId, ignoreCase = true)) &&
+                (_state.value.zeroTier.activeNetworkId.isBlank() ||
+                    _state.value.zeroTier.activeNetworkId.equals(config.networkId, ignoreCase = true))
+            if (!alreadyOnExpected) {
+                runCatching { accountClient.restore(config) }
+            }
             refreshZeroTierStatus()
             val snapshot = accountStore.snapshot()
             _state.update { it.copy(account = snapshot) }
@@ -965,12 +1151,11 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     private fun applyAccountConfig(config: AccountZtConfig) {
-        val current = _state.value
-        val networks = current.zeroTier.networks.filterNot { it.networkId == config.networkId } +
-            ZeroTierNetworkItem(config.networkId, "Aurora 账户网络", config.allowGlobal)
-        _state.update {
-            it.copy(
-                zeroTier = current.zeroTier.copy(
+        _state.update { s ->
+            val networks = s.zeroTier.networks.filterNot { it.networkId == config.networkId } +
+                ZeroTierNetworkItem(config.networkId, "Aurora 账户网络", config.allowGlobal)
+            s.copy(
+                zeroTier = s.zeroTier.copy(
                     networks = networks,
                     activeNetworkId = config.networkId,
                 ),
@@ -1172,13 +1357,12 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     private fun removeAccountNetwork(networkId: String) {
-        val current = _state.value
-        val networks = current.zeroTier.networks.filterNot { it.networkId == networkId }
-        _state.update {
-            it.copy(
-                zeroTier = current.zeroTier.copy(
+        _state.update { s ->
+            val networks = s.zeroTier.networks.filterNot { it.networkId == networkId }
+            s.copy(
+                zeroTier = s.zeroTier.copy(
                     networks = networks,
-                    activeNetworkId = if (current.zeroTier.activeNetworkId == networkId) "" else current.zeroTier.activeNetworkId,
+                    activeNetworkId = if (s.zeroTier.activeNetworkId == networkId) "" else s.zeroTier.activeNetworkId,
                 ),
             )
         }

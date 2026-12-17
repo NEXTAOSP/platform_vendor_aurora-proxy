@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -72,23 +73,93 @@ func main() {
 	daemon := newDaemonServer(*stateDir, *coreBin, *coreUID, *coreGID)
 	httpServer := &http.Server{
 		Handler:           daemon.routes(),
+		ConnContext:       connContextWithPeerCred,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	shutdownDone := make(chan struct{})
+	var shutdownTriggered atomic.Bool
 	go func() {
 		<-sigCh
+		shutdownTriggered.Store(true)
+		defer close(shutdownDone)
 		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 		defer cancel()
-		_ = daemon.stopInternal(ctx)
+		// Drain in-flight HTTP requests and reject new /v1/start calls first,
+		// then tear down routing and stop core before main() exits.
 		_ = httpServer.Shutdown(ctx)
+		_ = daemon.stopInternal(ctx)
 	}()
 
 	if err := httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
 		fmt.Fprintf(os.Stderr, "aurora_proxy_daemon: serve error: %v\n", err)
 		os.Exit(1)
 	}
+	if shutdownTriggered.Load() {
+		<-shutdownDone
+	}
+}
+
+type peerCredContextKey struct{}
+
+func readPeerCred(conn net.Conn) (*syscall.Ucred, error) {
+	uc, ok := conn.(*net.UnixConn)
+	if !ok {
+		return nil, nil
+	}
+	rawConn, err := uc.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	var (
+		ucred *syscall.Ucred
+		opErr error
+	)
+	if err := rawConn.Control(func(fd uintptr) {
+		ucred, opErr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+	}); err != nil {
+		return nil, err
+	}
+	return ucred, opErr
+}
+
+// isAllowedPeerUID permits root (0), system (1000), and regular Android app UIDs (>= 10000,
+// where SELinux enforces aurora_proxy_socket access for platform_app), while rejecting
+// untrusted non-platform system/shell UIDs such as shell (2000).
+func isAllowedPeerUID(uid uint32) bool {
+	return uid == 0 || uid == 1000 || uid >= 10000
+}
+
+func connContextWithPeerCred(ctx context.Context, conn net.Conn) context.Context {
+	ucred, err := readPeerCred(conn)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "aurora_proxy_daemon: SO_PEERCRED error: %v\n", err)
+		return ctx
+	}
+	if ucred != nil {
+		fmt.Fprintf(os.Stderr, "aurora_proxy_daemon: peer connected uid=%d gid=%d pid=%d\n", ucred.Uid, ucred.Gid, ucred.Pid)
+		return context.WithValue(ctx, peerCredContextKey{}, ucred)
+	}
+	return ctx
+}
+
+func peerCredFromContext(ctx context.Context) (*syscall.Ucred, bool) {
+	ucred, ok := ctx.Value(peerCredContextKey{}).(*syscall.Ucred)
+	return ucred, ok && ucred != nil
+}
+
+func peerAuthMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ucred, ok := peerCredFromContext(r.Context()); ok && !isAllowedPeerUID(ucred.Uid) {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"error": fmt.Sprintf("unauthorized peer uid %d", ucred.Uid),
+			})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func openControlListener(explicitPath string) (net.Listener, error) {

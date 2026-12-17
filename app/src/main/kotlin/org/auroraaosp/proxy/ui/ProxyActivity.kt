@@ -19,27 +19,43 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.auroraaosp.proxy.model.ProfileItem
 import org.auroraaosp.proxy.service.ProfileSyncScheduler
 import org.prismengine.core.*
 import org.prismengine.runtime.archetype
 
 class ProxyActivity : ComponentActivity() {
+    private lateinit var model: ProxyViewModel
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ProfileSyncScheduler.schedule(this)
         enableEdgeToEdge()
-        val model = ViewModelProvider(this)[ProxyViewModel::class.java]
+        model = ViewModelProvider(this)[ProxyViewModel::class.java]
         setContent {
             val state by model.state.collectAsStateWithLifecycle()
             AuroraProxyApp(model, state)
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        model.onForegroundChanged(true)
+    }
+
+    override fun onStop() {
+        model.onForegroundChanged(false)
+        super.onStop()
     }
 }
 
 @Composable
 private fun AuroraProxyApp(model: ProxyViewModel, state: ProxyUiState) {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val packageName = context.packageName
     val archetype = remember(state.themeSnapshot.pack, packageName) {
         state.themeSnapshot.archetype(packageName)
@@ -65,23 +81,36 @@ private fun AuroraProxyApp(model: ProxyViewModel, state: ProxyUiState) {
     // File pickers for local YAML import & JSON backup export/import
     val importYamlLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            runCatching {
-                val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+            coroutineScope.launch {
+                val text = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    }.getOrDefault("")
+                }
                 if (text.isNotBlank()) model.importRawProfile("导入文件", text)
             }
         }
     }
     val exportBackupLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(model.exportBackupJson()) }
+            coroutineScope.launch {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val json = model.exportBackupJson()
+                        context.contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(json) }
+                    }
+                }
             }
         }
     }
     val importBackupLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            runCatching {
-                val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+            coroutineScope.launch {
+                val text = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    }.getOrDefault("")
+                }
                 if (text.isNotBlank()) model.importBackupJson(text)
             }
         }
@@ -231,7 +260,12 @@ private fun AuroraProxyApp(model: ProxyViewModel, state: ProxyUiState) {
                             activeProfileId = state.activeProfileId,
                             onSelect = model::selectProfile,
                             onRefresh = model::refreshProfile,
-                            onEdit = { item -> editingProfile = item to model.readProfileText(item.id) },
+                            onEdit = { item ->
+                                coroutineScope.launch {
+                                    val text = model.readProfileText(item.id)
+                                    editingProfile = item to text
+                                }
+                            },
                             onDelete = model::deleteProfile,
                         )
                     },

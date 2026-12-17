@@ -9,12 +9,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 const maxLeaseBytes = 16 * 1024 * 1024
@@ -31,10 +34,25 @@ type kernelRouting interface {
 type routingRecord struct {
 	Version    int                `json:"version"`
 	Lease      string             `json:"lease"`
+	BootID     string             `json:"boot_id,omitempty"`
 	Policy     json.RawMessage    `json:"policy"`
 	Options    routingOptions     `json:"options"`
 	PlanDigest string             `json:"plan_digest"`
 	Intents    []routingOperation `json:"intents"`
+}
+
+var readBootID = func() string {
+	raw, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+func sameRoutingOptions(a, b routingOptions) bool {
+	a.CoreAlive = nil
+	b.CoreAlive = nil
+	return reflect.DeepEqual(a, b)
 }
 
 type durableRoutingBackend struct {
@@ -153,12 +171,35 @@ func (b *durableRoutingBackend) load() error {
 		return errors.New("invalid routing lease")
 	}
 	plan, digest, err := planHash(record.Policy, record.Options)
-	if err != nil || digest != record.PlanDigest {
-		return errors.New("routing journal plan differs from supported source; preserve for recovery")
+	if err == nil && digest == record.PlanDigest {
+		for _, op := range record.Intents {
+			if !allowedOperation(plan, op) {
+				return errors.New("routing journal contains an unowned operation")
+			}
+		}
+	} else {
+		// PlanDigest may differ across an OTA upgrade that updates generated netfilter rules.
+		// Rebuild a teardown-only plan from the validated record.Options so Recover() can still
+		// clean up owned chains, table, and priority without executing stale intents.
+		teardownPlan, _, teardownErr := planHash([]byte(`{"version":1,"mode":"default-direct","rules":[]}`), record.Options)
+		if teardownErr != nil {
+			return errors.New("routing journal options invalid; preserve for recovery")
+		}
+		plan = teardownPlan
 	}
-	for _, op := range record.Intents {
-		if !allowedOperation(plan, op) {
-			return errors.New("routing journal contains an unowned operation")
+	// If the device has rebooted since this lease was written and kernel state is absent,
+	// clear the stale routing.json automatically.
+	if record.BootID != "" {
+		if currentBoot := readBootID(); currentBoot != "" && record.BootID != currentBoot {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			absentErr := b.kernel.Absent(ctx, record.Options, plan)
+			cancel()
+			if absentErr == nil {
+				if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+					return err
+				}
+				return b.syncDirectory()
+			}
 		}
 	}
 	b.record = &record
@@ -207,7 +248,7 @@ func (b *durableRoutingBackend) Claim(ctx context.Context, options routingOption
 	if b.lock == nil || b.record != nil {
 		return "", errors.New("routing recovery or existing owner must finish first")
 	}
-	if !reflect.DeepEqual(options, b.options) {
+	if !sameRoutingOptions(options, b.options) {
 		return "", errors.New("routing reservation parameters differ")
 	}
 	plan, digest, err := planHash(b.proposed, options)
@@ -215,13 +256,13 @@ func (b *durableRoutingBackend) Claim(ctx context.Context, options routingOption
 		return "", err
 	}
 	if err := b.kernel.Vacant(ctx, options, plan); err != nil {
-		return "", errors.New("routing resources are not vacant")
+		return "", fmt.Errorf("routing resources are not vacant: %w", err)
 	}
 	random := make([]byte, 32)
 	if _, err := rand.Read(random); err != nil {
 		return "", err
 	}
-	record := &routingRecord{Version: 1, Lease: hex.EncodeToString(random), Policy: b.proposed, Options: options, PlanDigest: digest}
+	record := &routingRecord{Version: 1, Lease: hex.EncodeToString(random), BootID: readBootID(), Policy: b.proposed, Options: options, PlanDigest: digest}
 	b.record = record
 	b.plan = plan
 	// Return the lease even on a durability failure so the caller can reconcile the intent.
@@ -304,15 +345,15 @@ func (b *durableRoutingBackend) Recover(ctx context.Context) error {
 func (b *durableRoutingBackend) Close() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	var closeErr error
+	if b.lock != nil {
+		closeErr = b.lock.Close()
+		b.lock = nil
+	}
 	if b.record != nil {
-		return errors.New("routing cleanup required before releasing owner lock")
+		return errors.Join(errors.New("routing cleanup required before releasing owner lock"), closeErr)
 	}
-	if b.lock == nil {
-		return nil
-	}
-	err := b.lock.Close()
-	b.lock = nil
-	return err
+	return closeErr
 }
 
 func allowedOperation(plan routingPlan, operation routingOperation) bool {
@@ -321,7 +362,7 @@ func allowedOperation(plan routingPlan, operation routingOperation) bool {
 			continue
 		}
 		if operation.Kind == "restore" {
-			return len(operation.Args) == 0 && (operation.Payload == family.Mangle || operation.Payload == family.Filter)
+			return len(operation.Args) == 0 && (operation.Payload == family.Mangle || operation.Payload == family.Filter || (family.Nat != "" && operation.Payload == family.Nat))
 		}
 		if operation.Payload != "" {
 			return false

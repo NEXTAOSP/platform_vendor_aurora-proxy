@@ -23,8 +23,12 @@ const (
 	// linux/netlink.h NLM_F_DUMP_INTR. Go's syscall table has it on arm64
 	// but not amd64, so x86_64 host tests and GSI builds cannot use the
 	// syscall constant.
-	nlmFDumpIntr = 0x10
+	nlmFDumpIntr          = 0x10
+	maxNetlinkDumpRetries = 5
+	netlinkDumpBackoff    = 25 * time.Millisecond
 )
+
+var errNetlinkDumpInterrupted = errors.New("interrupted rule inventory")
 
 func decodeKernelRule(data []byte) (liveRule, error) {
 	if len(data) < 12 {
@@ -99,6 +103,24 @@ func decodeKernelRule(data []byte) (liveRule, error) {
 }
 
 func dumpKernelRules(ctx context.Context, family int) ([]liveRule, error) {
+	for attempt := 0; attempt < maxNetlinkDumpRetries; attempt++ {
+		rules, err := dumpKernelRulesOnce(ctx, family)
+		if !errors.Is(err, errNetlinkDumpInterrupted) {
+			return rules, err
+		}
+		if attempt+1 == maxNetlinkDumpRetries {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(netlinkDumpBackoff):
+		}
+	}
+	return nil, errNetlinkDumpInterrupted
+}
+
+func dumpKernelRulesOnce(ctx context.Context, family int) ([]liveRule, error) {
 	af := syscall.AF_INET
 	if family == 6 {
 		af = syscall.AF_INET6
@@ -125,6 +147,11 @@ func dumpKernelRules(ctx context.Context, family int) ([]liveRule, error) {
 	if timeout <= 0 {
 		return nil, context.DeadlineExceeded
 	}
+	// Clamp positive timeouts to at least 1ms so NsecToTimeval never truncates to 0
+	// (which Linux treats as an infinite SO_RCVTIMEO).
+	if timeout < time.Millisecond {
+		timeout = time.Millisecond
+	}
 	value := syscall.NsecToTimeval(timeout.Nanoseconds())
 	if err := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &value); err != nil {
 		return nil, err
@@ -136,7 +163,16 @@ func dumpKernelRules(ctx context.Context, family int) ([]liveRule, error) {
 	binary.LittleEndian.PutUint32(request[8:12], 1)
 	binary.LittleEndian.PutUint32(request[12:16], pid)
 	request[16] = uint8(af)
-	if err := syscall.Sendto(fd, request, 0, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK}); err != nil {
+	for {
+		err = syscall.Sendto(fd, request, 0, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK})
+		if err != syscall.EINTR {
+			break
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+	}
+	if err != nil {
 		return nil, err
 	}
 	buffer := make([]byte, 64*1024)
@@ -146,7 +182,17 @@ func dumpKernelRules(ctx context.Context, family int) ([]liveRule, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		size, _, flags, from, err := syscall.Recvmsg(fd, buffer, nil, 0)
+		var size, flags int
+		var from syscall.Sockaddr
+		for {
+			size, _, flags, from, err = syscall.Recvmsg(fd, buffer, nil, 0)
+			if err != syscall.EINTR {
+				break
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -163,8 +209,11 @@ func dumpKernelRules(ctx context.Context, family int) ([]liveRule, error) {
 			return nil, err
 		}
 		for _, message := range messages {
-			if message.Header.Seq != 1 || message.Header.Pid != pid || message.Header.Flags&nlmFDumpIntr != 0 {
-				return nil, errors.New("interrupted or mismatched rule inventory")
+			if message.Header.Flags&nlmFDumpIntr != 0 {
+				return nil, errNetlinkDumpInterrupted
+			}
+			if message.Header.Seq != 1 || message.Header.Pid != pid {
+				return nil, errors.New("mismatched rule inventory")
 			}
 			switch message.Header.Type {
 			case syscall.NLMSG_DONE:
