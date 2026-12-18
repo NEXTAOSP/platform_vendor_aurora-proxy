@@ -699,15 +699,19 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
 
     fun updateSettings(reloadCore: Boolean = true, transform: (FlClashSettings) -> FlClashSettings) {
         var bypassChanged = false
+        var dnsEnableChanged = false
         _state.update { s ->
             val next = transform(s.settings)
             bypassChanged = next.bypassLan != s.settings.bypassLan ||
                 next.customBypassCidrs != s.settings.customBypassCidrs
+            dnsEnableChanged = next.dns.enable != s.settings.dns.enable
             s.copy(settings = next)
         }
         persistCurrent()
         if (_state.value.status.isRunning) {
-            if (bypassChanged) {
+            if (dnsEnableChanged) {
+                reloadRunningCore(refreshRoutingAfter = true)
+            } else if (bypassChanged) {
                 refreshDaemonRoutingQuietly()
             } else if (reloadCore) {
                 reloadRunningCore()
@@ -741,7 +745,7 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
                     repo.buildStartRequestPayload(currentPersisted(), resolver)
                 }
                 payload.onSuccess { res ->
-                    daemon.start(res.payload)
+                    daemon.refreshRouting(res.payload)
                         .onSuccess { st ->
                             _state.update {
                                 it.copy(
@@ -772,7 +776,7 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun reloadRunningCore() {
+    private fun reloadRunningCore(refreshRoutingAfter: Boolean = false) {
         val activeId = _state.value.activeProfileId
         if (activeId.isBlank()) return
         viewModelScope.launch {
@@ -783,6 +787,9 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
                 .put("overrides", _state.value.settings.toDaemonOverrideJson())
             daemon.reload(req)
                 .onSuccess {
+                    if (refreshRoutingAfter) {
+                        refreshDaemonRoutingQuietly()
+                    }
                     refreshProxies()
                     refreshRulesAndProviders()
                     showToast("核心配置已热重载")

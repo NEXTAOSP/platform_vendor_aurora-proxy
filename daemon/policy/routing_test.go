@@ -188,6 +188,16 @@ func TestDNSInterceptionBypassesAndConnmark(t *testing.T) {
 			if !strings.Contains(family.Mangle, "-A aurora_proxy_out -d 255.255.255.255/32 -j RETURN") {
 				t.Fatal("IPv4 mangle missing 255.255.255.255/32 broadcast bypass")
 			}
+			for _, want := range []string{
+				"-A aurora_proxy_out -p udp --dport 53 -j RETURN",
+				"-A aurora_proxy_out -p tcp --dport 53 -j RETURN",
+				"-A aurora_proxy_in -i lo -d 127.0.0.1/32 -p udp --dport 1053 -j RETURN",
+				"-A aurora_proxy_in -i lo -d 127.0.0.1/32 -p tcp --dport 1053 -j RETURN",
+			} {
+				if !strings.Contains(family.Mangle, want) {
+					t.Fatalf("IPv4 mangle missing DNS double-hijack guard %q", want)
+				}
+			}
 		} else if family.Nat != "" {
 			t.Fatal("IPv6 plan must not emit *nat (CONFIG_IP6_NF_NAT is not set in GKI kernels)")
 		}
@@ -233,11 +243,17 @@ func TestDNSInterceptionBypassesAndConnmark(t *testing.T) {
 	if !strings.Contains(customPlan.Families[0].Nat, "--to-ports 5354") {
 		t.Fatal("custom DNSPort not applied")
 	}
+	if !strings.Contains(customPlan.Families[0].Mangle, "-A aurora_proxy_in -i lo -d 127.0.0.1/32 -p udp --dport 5354 -j RETURN") {
+		t.Fatal("custom DNSPort guard not applied in aurora_proxy_in")
+	}
 	disabled := testRoutingOptions()
 	disabled.DNSPort = -1
 	disabledPlan := decodePlan(t, `{"version":1,"mode":"default-direct","rules":[]}`, disabled)
 	if disabledPlan.Families[0].Nat != "" || strings.Contains(disabledPlan.Families[0].Filter, "--dport 853") {
 		t.Fatal("DNSPort=-1 should disable DNS takeover and DoT reject")
+	}
+	if strings.Contains(disabledPlan.Families[0].Mangle, "--dport 53") || strings.Contains(disabledPlan.Families[0].Mangle, "--dport 1053") {
+		t.Fatal("DNSPort=-1 should not emit DNS port bypass rules")
 	}
 }
 
@@ -274,9 +290,19 @@ func TestFakeIPTrafficAlwaysReachesCore(t *testing.T) {
 			t.Fatal("IPv6 plan must not carry the IPv4 fake-ip rule")
 		}
 		if family.Family == 4 {
-			// Must be evaluated before per-app direct exclusions and after the core/exempt returns.
-			if strings.Index(family.Mangle, "198.18.0.0/15") > strings.Index(family.Mangle, "--uid-owner 10002 -j RETURN") {
-				t.Fatal("fake-ip mark must precede per-app direct return")
+			coreIdx := strings.Index(family.Mangle, "--uid-owner 1066 -j RETURN")
+			fakeIdx := strings.Index(family.Mangle, "198.18.0.0/15")
+			exemptIdx := strings.Index(family.Mangle, "--uid-owner 10123 -j RETURN")
+			directIdx := strings.Index(family.Mangle, "--uid-owner 10002 -j RETURN")
+			if coreIdx < 0 || fakeIdx < 0 || exemptIdx < 0 || directIdx < 0 {
+				t.Fatal("missing expected core/fake-ip/exempt/direct rules")
+			}
+			// CoreUID must precede fake-ip (prevent loops); exempt apps and direct apps must follow fake-ip.
+			if !(coreIdx < fakeIdx && fakeIdx < exemptIdx && exemptIdx < directIdx) {
+				t.Fatalf("unexpected rule order: core=%d fake=%d exempt=%d direct=%d", coreIdx, fakeIdx, exemptIdx, directIdx)
+			}
+			if !strings.Contains(family.Mangle, "-A aurora_proxy_out -d 198.18.0.0/15 -p tcp -j CONNMARK --save-mark --nfmask 0x10000000 --ctmask 0x10000000") {
+				t.Fatal("fake-ip TCP rule must save CONNMARK before returning")
 			}
 		}
 	}
