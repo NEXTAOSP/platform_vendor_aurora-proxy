@@ -208,6 +208,11 @@ func (d *daemonServer) handleStart(w http.ResponseWriter, r *http.Request) {
 
 	compiled, err := d.core.CompileProfile(r.Context(), []byte(req.ProfileYAML), req.Subscription, req.Overrides, true)
 	if err != nil {
+		if !isOfflineRetryableCompileError(err) {
+			// Surface syntax/schema/missing-proxy errors directly instead of letting the core exit later.
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "profile compile failed: " + err.Error()})
+			return
+		}
 		// Fall back to offline structural compilation when `--validate` fails due to missing
 		// geodata / unreachable remote rule-providers so an offline device can still start.
 		var offlineErr error
@@ -269,6 +274,13 @@ func (d *daemonServer) handleStart(w http.ResponseWriter, r *http.Request) {
 		var readyOnce sync.Once
 		readyFile, readySession := d.core.readiness()
 
+		// Publish cancel/done before starting the goroutine so an unexpected core exit
+		// during activation can cancel routing immediately.
+		d.mu.Lock()
+		d.routeCancel = routeCancel
+		d.routeDone = routeDone
+		d.mu.Unlock()
+
 		go func() {
 			err := policy.RunSession(
 				routeCtx,
@@ -297,6 +309,10 @@ func (d *daemonServer) handleStart(w http.ResponseWriter, r *http.Request) {
 			d.routingActive = false
 			d.routeTable = 0
 			d.rulePriority = 0
+			if d.routeDone == routeDone {
+				d.routeCancel = nil
+				d.routeDone = nil
+			}
 			failed := err != nil && !errors.Is(err, context.Canceled)
 			if failed {
 				d.lastError = err.Error()
@@ -306,6 +322,9 @@ func (d *daemonServer) handleStart(w http.ResponseWriter, r *http.Request) {
 			if failed {
 				// Routing is gone; do not leave an orphan core running.
 				_ = d.core.Stop()
+				if d.coreTransport != nil {
+					d.coreTransport.CloseIdleConnections()
+				}
 			}
 			routeDone <- err
 			close(routeDone)
@@ -316,6 +335,9 @@ func (d *daemonServer) handleStart(w http.ResponseWriter, r *http.Request) {
 		case err := <-routeDone:
 			routeCancel()
 			_ = d.core.Stop()
+			if err == nil {
+				err = errors.New("routing session exited prematurely")
+			}
 			d.setError(err)
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "routing activation failed: " + err.Error()})
 			return
@@ -328,11 +350,6 @@ func (d *daemonServer) handleStart(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusGatewayTimeout, map[string]any{"error": err.Error()})
 			return
 		}
-
-		d.mu.Lock()
-		d.routeCancel = routeCancel
-		d.routeDone = routeDone
-		d.mu.Unlock()
 	}
 
 	d.mu.Lock()
@@ -385,6 +402,9 @@ func (d *daemonServer) stopInternal(ctx context.Context) error {
 	}
 
 	coreErr := d.core.Stop()
+	if d.coreTransport != nil {
+		d.coreTransport.CloseIdleConnections()
+	}
 	combined := errors.Join(routeErr, coreErr)
 
 	d.mu.Lock()
@@ -440,7 +460,15 @@ func (d *daemonServer) handleReload(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"reloaded": true})
+	newDnsPort := 0
+	if !dnsEnabledInProfile(compiled) {
+		newDnsPort = -1
+	}
+	d.mu.Lock()
+	dnsChanged := d.dnsPort != newDnsPort
+	d.dnsPort = newDnsPort
+	d.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"reloaded": true, "dns_changed": dnsChanged})
 }
 
 func (d *daemonServer) handleRefreshRouting(w http.ResponseWriter, r *http.Request) {
@@ -540,13 +568,15 @@ func (d *daemonServer) handleRefreshRouting(w http.ResponseWriter, r *http.Reque
 		d.routingActive = false
 		d.routeTable = 0
 		d.rulePriority = 0
+		if d.routeDone == routeDone {
+			d.routeCancel = nil
+			d.routeDone = nil
+		}
 		failed := err != nil && !errors.Is(err, context.Canceled)
 		if failed {
 			d.lastError = err.Error()
 			d.state = stateError
 		}
-		d.routeCancel = nil
-		d.routeDone = nil
 		d.mu.Unlock()
 		if failed {
 			_ = d.core.Stop()
@@ -714,6 +744,31 @@ func bytesTrimSpace(raw []byte) []byte {
 
 func checkNoLocalError(err error) bool {
 	return err == nil || errors.Is(err, os.ErrNotExist)
+}
+
+func isOfflineRetryableCompileError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"dial disallowed",
+		"timeout",
+		"deadline exceeded",
+		"no such host",
+		"connection refused",
+		"network is unreachable",
+		"geoip",
+		"geosite",
+		"mmdb",
+		"provider",
+		"配置校验超时",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 // dnsEnabledInProfile reports whether the compiled Mihomo profile runs its DNS server.

@@ -451,11 +451,12 @@ func ensureDefaultDNS(profile map[string]any) {
 
 // connectivityFakeIPFilter keeps Android's captive-portal / connectivity probes on real IPs,
 // otherwise NetworkMonitor validates against a fake address and shows a Wi-Fi "!" badge.
+// Intentionally excludes www.google.com so normal Google browsing keeps fake-ip protection
+// against domestic DNS poisoning.
 var connectivityFakeIPFilter = []string{
 	"connectivitycheck.gstatic.com",
 	"connectivitycheck.android.com",
 	"clients3.google.com",
-	"www.google.com",
 	"+.msftconnecttest.com",
 	"+.msftncsi.com",
 	"captive.apple.com",

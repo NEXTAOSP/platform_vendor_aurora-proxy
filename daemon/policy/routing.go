@@ -119,20 +119,21 @@ func buildRoutingPlan(raw []byte, options routingOptions) ([]byte, error) {
 			return nil, errors.New("core and interconnect UIDs cannot be proxied or blocked")
 		}
 	}
-	var exemptionUIDs []int
+	var appExemptionUIDs []int
 	for uid := range exempt {
-		exemptionUIDs = append(exemptionUIDs, uid)
+		if uid != options.CoreUID {
+			appExemptionUIDs = append(appExemptionUIDs, uid)
+		}
 	}
-	sort.Ints(exemptionUIDs)
+	sort.Ints(appExemptionUIDs)
 	plan := routingPlan{Version: 1, Mark: proxyMark}
 	for _, family := range []int{4, 6} {
 		var mangle, filter, nat strings.Builder
 		fmt.Fprintf(&mangle, "*mangle\n:%s - [0:0]\n:%s - [0:0]\n-F %s\n-F %s\n", outputChain, inputChain, outputChain, inputChain)
 		// Preserve all Android and vendor bits. Clear only the bit owned by this feature.
 		fmt.Fprintf(&mangle, "-A %s -j MARK --set-xmark %s\n", outputChain, clearProxyMark)
-		for _, uid := range exemptionUIDs {
-			fmt.Fprintf(&mangle, "-A %s -m owner --uid-owner %d -j RETURN\n", outputChain, uid)
-		}
+		// CoreUID must return unconditionally first to prevent any routing loop.
+		fmt.Fprintf(&mangle, "-A %s -m owner --uid-owner %d -j RETURN\n", outputChain, options.CoreUID)
 		// Bypass ZeroTier overlay interfaces so overlay traffic never loops into TPROXY.
 		fmt.Fprintf(&mangle, "-A %s -o aurorazt+ -j RETURN\n", outputChain)
 		// Honour explicitly bound sockets (explicitlySelected) and VPN-protected sockets (protectedFromVpn).
@@ -140,6 +141,11 @@ func buildRoutingPlan(raw []byte, options routingOptions) ([]byte, error) {
 		fmt.Fprintf(&mangle, "-A %s -m mark --mark 0x20000/0x20000 -j RETURN\n", outputChain)
 		// Bypass loopback traffic before UID marking (xt_addrtype is not built into GKI kernels).
 		fmt.Fprintf(&mangle, "-A %s -o lo -j RETURN\n", outputChain)
+		if dnsPort > 0 && family == 4 {
+			// Port 53 is redirected to Mihomo DNS in nat OUTPUT; never also mark it for TPROXY.
+			fmt.Fprintf(&mangle, "-A %s -p udp --dport 53 -j RETURN\n", outputChain)
+			fmt.Fprintf(&mangle, "-A %s -p tcp --dport 53 -j RETURN\n", outputChain)
+		}
 		prefixes := []string{"0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4", "255.255.255.255/32"}
 		if family == 6 {
 			prefixes = []string{"::/128", "::1/128", "fe80::/10", "ff00::/8"}
@@ -160,11 +166,16 @@ func buildRoutingPlan(raw []byte, options routingOptions) ([]byte, error) {
 		// orphan packets where xt_owner has no socket) so they stay on the TPROXY path.
 		fmt.Fprintf(&mangle, "-A %s -p tcp -m connmark --mark %s -j CONNMARK --restore-mark --nfmask %s --ctmask %s\n", outputChain, proxyMark, proxyMarkMask, proxyMarkMask)
 		fmt.Fprintf(&mangle, "-A %s -p tcp -m mark --mark %s -j RETURN\n", outputChain, proxyMark)
-		// Fake-IP addresses only mean something to the core. Any process that resolved one
-		// through the redirected DNS (direct apps, system services) must reach the core so the
-		// real destination is restored, otherwise the packets leave on the wire and black-hole.
+		// Fake-IP addresses only mean something to the core. Any non-core process (including
+		// exempt apps like AuroraProxy, direct apps, and system services) that resolved one
+		// through the redirected DNS must reach the core so the real destination is restored,
+		// otherwise the packets leave on the wire and black-hole.
 		if dnsPort > 0 && family == 4 {
 			addFakeIPMark(&mangle)
+		}
+		// Exempt apps (AuroraProxy, Interconnect, KDE Connect) stay direct for all real IPs.
+		for _, uid := range appExemptionUIDs {
+			fmt.Fprintf(&mangle, "-A %s -m owner --uid-owner %d -j RETURN\n", outputChain, uid)
 		}
 		// Per-app exclusions are terminal, including block (handled in filter).
 		for _, entry := range selected.Rules {
@@ -195,6 +206,12 @@ func buildRoutingPlan(raw []byte, options routingOptions) ([]byte, error) {
 		if family == 6 {
 			loopback = "::1"
 			route = "::/0"
+		}
+		if dnsPort > 0 && family == 4 {
+			// Defense-in-depth: never TPROXY packets already redirected to loopback Mihomo DNS.
+			for _, protocol := range []string{"tcp", "udp"} {
+				fmt.Fprintf(&mangle, "-A %s -i lo -d 127.0.0.1/32 -p %s --dport %d -j RETURN\n", inputChain, protocol, dnsPort)
+			}
 		}
 		for _, protocol := range []string{"tcp", "udp"} {
 			fmt.Fprintf(&mangle, "-A %s -i lo -m mark --mark %s -p %s -j TPROXY --on-ip %s --on-port 17893 --tproxy-mark %s\n", inputChain, proxyMark, protocol, loopback, proxyMark)
@@ -277,9 +294,11 @@ func buildRoutingPlan(raw []byte, options routingOptions) ([]byte, error) {
 const fakeIPRange = "198.18.0.0/15"
 
 func addFakeIPMark(output *strings.Builder) {
-	for _, protocol := range []string{"tcp", "udp"} {
-		fmt.Fprintf(output, "-A %s -d %s -p %s -j MARK --set-xmark %s\n", outputChain, fakeIPRange, protocol, proxyMark)
-	}
+	fmt.Fprintf(output, "-A %s -d %s -p tcp -j MARK --set-xmark %s\n", outputChain, fakeIPRange, proxyMark)
+	fmt.Fprintf(output, "-A %s -d %s -p tcp -j CONNMARK --save-mark --nfmask %s --ctmask %s\n", outputChain, fakeIPRange, proxyMarkMask, proxyMarkMask)
+	fmt.Fprintf(output, "-A %s -d %s -p tcp -j RETURN\n", outputChain, fakeIPRange)
+	fmt.Fprintf(output, "-A %s -d %s -p udp -j MARK --set-xmark %s\n", outputChain, fakeIPRange, proxyMark)
+	fmt.Fprintf(output, "-A %s -d %s -p udp -j RETURN\n", outputChain, fakeIPRange)
 }
 
 func addUIDMark(output *strings.Builder, uid int) {
