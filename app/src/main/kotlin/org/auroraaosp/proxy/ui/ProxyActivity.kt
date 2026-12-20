@@ -2,6 +2,7 @@
 package org.auroraaosp.proxy.ui
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -28,6 +29,10 @@ import org.prismengine.core.*
 import org.prismengine.runtime.archetype
 
 class ProxyActivity : ComponentActivity() {
+    companion object {
+        const val ACTION_FIREWALL = "org.auroraaosp.proxy.ACTION_FIREWALL"
+    }
+
     private lateinit var model: ProxyViewModel
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -35,9 +40,24 @@ class ProxyActivity : ComponentActivity() {
         ProfileSyncScheduler.schedule(this)
         enableEdgeToEdge()
         model = ViewModelProvider(this)[ProxyViewModel::class.java]
+        handleIncomingIntent(intent)
         setContent {
             val state by model.state.collectAsStateWithLifecycle()
             AuroraProxyApp(model, state)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        val uid = intent.getIntExtra(Intent.EXTRA_UID, -1)
+        if (intent.action == ACTION_FIREWALL || uid >= 0) {
+            model.requestOpenFirewallSection(if (uid >= 0) uid else null)
         }
     }
 
@@ -69,6 +89,12 @@ private fun AuroraProxyApp(model: ProxyViewModel, state: ProxyUiState) {
     }
 
     var selectedSection by rememberSaveable { mutableStateOf("dashboard") }
+    LaunchedEffect(state.openAppsSectionNonce) {
+        if (state.openAppsSectionNonce > 0) {
+            selectedSection = "apps"
+        }
+    }
+
     var overlay by remember { mutableStateOf<PrismOverlay?>(null) }
     val dismiss: () -> Unit = remember { { overlay = null } }
 
@@ -116,6 +142,10 @@ private fun AuroraProxyApp(model: ProxyViewModel, state: ProxyUiState) {
         }
     }
 
+    val restrictedAppCount = remember(state.firewallStates) {
+        state.firewallStates.values.count { it.hasAnyRestriction }
+    }
+
     // 1. Dashboard Section
     val dashboardSection = PrismSection(
         id = "dashboard",
@@ -157,6 +187,23 @@ private fun AuroraProxyApp(model: ProxyViewModel, state: ProxyUiState) {
             PrismCollection(
                 "quick", "快捷操作",
                 buildList {
+                    add(
+                        PrismNode.Action(
+                            NodeLabel(
+                                "quick-firewall",
+                                "系统防火墙与联网控制",
+                                buildString {
+                                    append("已限制 $restrictedAppCount 个应用")
+                                    if (state.firewallGlobal.restrictNewApps) append(" · 新装默认断网")
+                                    val ts = state.firewallGlobal.trackerShield
+                                    if (ts.available) append(" · Tracker Shield ${ts.modeLabel}")
+                                },
+                                "⊘",
+                            ),
+                            invoke = { selectedSection = "apps" },
+                            liveTile = LiveTileMeta(TileSpan.Banner),
+                        )
+                    )
                     add(
                         PrismNode.Toggle(
                             NodeLabel(
@@ -364,20 +411,22 @@ private fun AuroraProxyApp(model: ProxyViewModel, state: ProxyUiState) {
         ),
     )
 
-    // 4. Per-App & ZeroTier & Connections & Logs Section
+    // 4. Per-App Firewall & Proxy & ZeroTier & Connections & Logs Section
     val appsTrafficSection = PrismSection(
         id = "apps",
-        title = "组网与流量",
+        title = "防火墙与流量",
         icon = "◎",
         collections = listOf(
             PrismCollection(
                 "apps-traffic", null,
                 listOf(
-                    PrismNode.Custom(NodeLabel("apps-board", "分应用、ZeroTier 与流量")) {
+                    PrismNode.Custom(NodeLabel("apps-board", "防火墙、分应用、ZeroTier 与流量")) {
                         AppsAndTrafficBoard(
                             state = state,
                             onSetAppPolicyMode = model::setAppPolicyMode,
                             onSetAppAction = model::setAppAction,
+                            onUpdateAppFirewall = model::updateAppFirewall,
+                            onClearFocusUid = model::clearFocusUid,
                             onApplyAppPolicy = model::applyAppPolicyNow,
                             onCloseConnection = model::closeConnection,
                             onCloseAllConnections = model::closeAllConnections,
@@ -459,7 +508,10 @@ private fun AuroraProxyApp(model: ProxyViewModel, state: ProxyUiState) {
                 ),
                 PrismNode.Action(
                     NodeLabel("cmd-refresh", "刷新状态", icon = "↻"),
-                    invoke = { model.refreshDaemonStatus(syncRuntime = true) },
+                    invoke = {
+                        model.refreshDaemonStatus(syncRuntime = true)
+                        model.refreshFirewallState()
+                    },
                 ),
             ),
             overlay = overlay,

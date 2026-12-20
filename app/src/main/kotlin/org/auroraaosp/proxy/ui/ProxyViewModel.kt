@@ -23,6 +23,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.auroraaosp.proxy.data.DaemonClient
+import org.auroraaosp.proxy.data.FirewallPolicyBridge
 import org.auroraaosp.proxy.data.PackageUidResolver
 import org.auroraaosp.proxy.data.ProxyRepository
 import org.auroraaosp.proxy.account.*
@@ -59,9 +60,13 @@ data class ProxyUiState(
     val logs: List<LogLine> = emptyList(),
     val externalIpInfo: String = "",
     val checkingIp: Boolean = false,
-    // Installed apps
+    // Installed apps & VoltageOS system firewall state
     val installedApps: List<InstalledAppInfo> = emptyList(),
     val loadingApps: Boolean = false,
+    val firewallStates: Map<Int, AppFirewallState> = emptyMap(),
+    val firewallGlobal: FirewallGlobalState = FirewallGlobalState(),
+    val focusUid: Int? = null,
+    val openAppsSectionNonce: Int = 0,
     // ZeroTier system node
     val zeroTier: ZeroTierSettings = ZeroTierSettings(),
     val zeroTierStatus: ZeroTierRuntimeStatus = ZeroTierRuntimeStatus(),
@@ -74,6 +79,7 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
     private val daemon = DaemonClient()
     private val repo = ProxyRepository(app)
     private val resolver = PackageUidResolver(app)
+    private val firewall = FirewallPolicyBridge(app)
     private val zeroTierClient = ZeroTierClient()
     private val accountStore = AccountStore(app)
     private val accountClient = ZeroTierAccountClient(zeroTierClient)
@@ -92,7 +98,7 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
                 _state.update { it.copy(themeSnapshot = snap) }
             }
         }
-        // 2. Load local persisted profiles, overrides, app policy, and installed apps.
+        // 2. Load local persisted profiles, overrides, app policy, installed apps, and firewall state.
         viewModelScope.launch {
             val persisted = withContext(Dispatchers.IO) { repo.loadState() }
             _state.update {
@@ -112,10 +118,109 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
                 syncPrefs.edit().remove("last_error").apply()
             }
             refreshInstalledApps()
+            refreshFirewallState()
             refreshDaemonStatus(syncRuntime = true)
             refreshZeroTierStatus()
             _state.update { it.copy(account = accountStore.snapshot()) }
             restoreAccountConfigQuietly()
+        }
+    }
+
+    fun requestOpenFirewallSection(uid: Int?) {
+        _state.update {
+            it.copy(
+                focusUid = uid,
+                openAppsSectionNonce = it.openAppsSectionNonce + 1,
+            )
+        }
+        refreshFirewallState()
+    }
+
+    fun clearFocusUid() {
+        _state.update { it.copy(focusUid = null) }
+    }
+
+    fun refreshFirewallState() {
+        viewModelScope.launch {
+            val (uidPolicies, global) = withContext(Dispatchers.IO) {
+                firewall.loadRestrictedUidPolicies() to firewall.readGlobalState()
+            }
+            _state.update {
+                it.copy(
+                    firewallStates = uidPolicies,
+                    firewallGlobal = global,
+                )
+            }
+        }
+    }
+
+    fun updateAppFirewall(uid: Int, transform: (AppFirewallState) -> AppFirewallState) {
+        viewModelScope.launch {
+            val prev = _state.value.firewallStates[uid] ?: AppFirewallState()
+            val desired = transform(prev)
+            val result = withContext(Dispatchers.IO) { firewall.updateUidPolicy(uid, desired) }
+            result.onSuccess { actual ->
+                _state.update { s ->
+                    val nextMap = s.firewallStates.toMutableMap()
+                    if (actual.hasAnyRestriction) nextMap[uid] = actual else nextMap.remove(uid)
+                    s.copy(firewallStates = nextMap)
+                }
+                if (prev.blockAll != actual.blockAll && _state.value.status.isRunning) {
+                    refreshDaemonRoutingQuietly()
+                }
+            }.onFailure { e ->
+                showToast("更新系统防火墙策略失败：${e.message}")
+            }
+        }
+    }
+
+    fun setRestrictNewApps(enabled: Boolean) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { firewall.setRestrictNewApps(enabled) }
+            res.onSuccess {
+                _state.update { it.copy(firewallGlobal = it.firewallGlobal.copy(restrictNewApps = enabled)) }
+                showToast(if (enabled) "新装应用将默认禁止联网" else "新装应用将默认允许联网")
+            }.onFailure { e ->
+                showToast("设置失败：${e.message}")
+            }
+        }
+    }
+
+    fun setCleartextPolicy(policy: Int) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { firewall.setCleartextPolicy(policy) }
+            res.onSuccess {
+                _state.update { it.copy(firewallGlobal = it.firewallGlobal.copy(cleartextPolicy = policy)) }
+                val label = when (policy) {
+                    FirewallPolicyBridge.CLEARTEXT_LOG -> "仅记录明文流量"
+                    FirewallPolicyBridge.CLEARTEXT_REJECT -> "已阻断全局非 TLS 明文流量"
+                    else -> "已关闭全局明文流量限制"
+                }
+                showToast(label)
+            }.onFailure { e ->
+                showToast("设置失败：${e.message}")
+            }
+        }
+    }
+
+    fun setTrackerShieldMode(mode: Int) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { firewall.setTrackerShieldMode(mode) }
+            res.onSuccess {
+                val refreshed = withContext(Dispatchers.IO) { firewall.readTrackerShieldStatus() }
+                _state.update { it.copy(firewallGlobal = it.firewallGlobal.copy(trackerShield = refreshed)) }
+                showToast("Tracker Shield 已切换为：${refreshed.modeLabel}")
+            }.onFailure { e ->
+                showToast("切换 Tracker Shield 失败：${e.message}")
+            }
+        }
+    }
+
+    fun openTrackerShieldDashboard() {
+        runCatching {
+            app.startActivity(firewall.buildTrackerShieldDashboardIntent())
+        }.onFailure { e ->
+            showToast("无法打开追踪器防护面板：${e.message}")
         }
     }
 
@@ -134,6 +239,7 @@ class ProxyViewModel(private val app: Application) : AndroidViewModel(app) {
                     }
                 }
             }
+            refreshFirewallState()
             refreshDaemonStatus(syncRuntime = true)
             refreshZeroTierStatus()
         } else {
