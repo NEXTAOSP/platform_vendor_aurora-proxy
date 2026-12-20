@@ -57,6 +57,7 @@ func newRoutingTransaction(raw []byte, options routingOptions, backend routingBa
 	}
 	options.ExemptUIDs = append([]int(nil), options.ExemptUIDs...)
 	options.ApplicationUIDs = append([]int(nil), options.ApplicationUIDs...)
+	options.FirewallBlockedUIDs = normalizeRoutingOptionsSlice(options.FirewallBlockedUIDs)
 	options.Bypass = append(options.Bypass[:0:0], options.Bypass...)
 	encoded, err := buildRoutingPlan(raw, options)
 	if err != nil {

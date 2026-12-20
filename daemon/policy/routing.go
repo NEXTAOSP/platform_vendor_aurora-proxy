@@ -22,14 +22,15 @@ const filterChain = "aurora_proxy_block"
 const dnsChain = "aurora_proxy_dns"
 
 type routingOptions struct {
-	CoreUID         int            `json:"core_uid"`
-	ExemptUIDs      []int          `json:"exempt_uids"`
-	ApplicationUIDs []int          `json:"application_uids"`
-	Bypass          []netip.Prefix `json:"bypass_networks"`
-	Table           int            `json:"route_table"`
-	Priority        int            `json:"rule_priority"`
-	DNSPort         int            `json:"dns_port,omitempty"`
-	CoreAlive       func() error   `json:"-"`
+	CoreUID             int            `json:"core_uid"`
+	ExemptUIDs          []int          `json:"exempt_uids"`
+	ApplicationUIDs     []int          `json:"application_uids"`
+	FirewallBlockedUIDs []int          `json:"firewall_blocked_uids,omitempty"`
+	Bypass              []netip.Prefix `json:"bypass_networks"`
+	Table               int            `json:"route_table"`
+	Priority            int            `json:"rule_priority"`
+	DNSPort             int            `json:"dns_port,omitempty"`
+	CoreAlive           func() error   `json:"-"`
 }
 
 type routingFamily struct {
@@ -103,6 +104,19 @@ func buildRoutingPlan(raw []byte, options routingOptions) ([]byte, error) {
 		}
 		applicationUIDs[uid] = true
 	}
+	if len(options.FirewallBlockedUIDs) > 4096 {
+		return nil, errors.New("too many firewall blocked UIDs")
+	}
+	blockedSet := make(map[int]bool, len(options.FirewallBlockedUIDs))
+	for _, uid := range options.FirewallBlockedUIDs {
+		appID := uid % 100000
+		if uid < 0 || uid > 1<<31-1 || appID < 10000 || appID > 19999 {
+			return nil, errors.New("invalid firewall blocked UID")
+		}
+		if !exempt[uid] {
+			blockedSet[uid] = true
+		}
+	}
 	if selected.Mode == "default-proxy" && len(applicationUIDs) == 0 {
 		return nil, errors.New("default-proxy requires the current installed application UID list")
 	}
@@ -118,7 +132,16 @@ func buildRoutingPlan(raw []byte, options routingOptions) ([]byte, error) {
 		if exempt[entry.UID] && entry.Action != "direct" {
 			return nil, errors.New("core and interconnect UIDs cannot be proxied or blocked")
 		}
+		if entry.Action == "block" {
+			blockedSet[entry.UID] = true
+		}
 	}
+	var allBlockedUIDs []int
+	for uid := range blockedSet {
+		allBlockedUIDs = append(allBlockedUIDs, uid)
+	}
+	sort.Ints(allBlockedUIDs)
+
 	var appExemptionUIDs []int
 	for uid := range exempt {
 		if uid != options.CoreUID {
@@ -145,6 +168,11 @@ func buildRoutingPlan(raw []byte, options routingOptions) ([]byte, error) {
 			// Port 53 is redirected to Mihomo DNS in nat OUTPUT; never also mark it for TPROXY.
 			fmt.Fprintf(&mangle, "-A %s -p udp --dport 53 -j RETURN\n", outputChain)
 			fmt.Fprintf(&mangle, "-A %s -p tcp --dport 53 -j RETURN\n", outputChain)
+		}
+		// UIDs blocked by VoltageOS system firewall (POLICY_REJECT_ALL) or per-app block rules
+		// must never acquire proxyMark or enter TPROXY (even for cached Fake-IP destinations).
+		for _, uid := range allBlockedUIDs {
+			fmt.Fprintf(&mangle, "-A %s -m owner --uid-owner %d -j RETURN\n", outputChain, uid)
 		}
 		prefixes := []string{"0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4", "255.255.255.255/32"}
 		if family == 6 {
@@ -177,10 +205,13 @@ func buildRoutingPlan(raw []byte, options routingOptions) ([]byte, error) {
 		for _, uid := range appExemptionUIDs {
 			fmt.Fprintf(&mangle, "-A %s -m owner --uid-owner %d -j RETURN\n", outputChain, uid)
 		}
-		// Per-app exclusions are terminal, including block (handled in filter).
+		// Per-app exclusions are terminal; blocked UIDs already returned above.
 		for _, entry := range selected.Rules {
+			if blockedSet[entry.UID] {
+				continue
+			}
 			switch entry.Action {
-			case "direct", "block":
+			case "direct":
 				fmt.Fprintf(&mangle, "-A %s -m owner --uid-owner %d -j RETURN\n", outputChain, entry.UID)
 			case "proxy":
 				addUIDMark(&mangle, entry.UID)
@@ -189,7 +220,7 @@ func buildRoutingPlan(raw []byte, options routingOptions) ([]byte, error) {
 		if selected.Mode == "default-proxy" {
 			var defaults []int
 			for uid := range applicationUIDs {
-				if !explicit[uid] && !exempt[uid] {
+				if !explicit[uid] && !exempt[uid] && !blockedSet[uid] {
 					defaults = append(defaults, uid)
 				}
 			}
@@ -225,10 +256,8 @@ func buildRoutingPlan(raw []byte, options routingOptions) ([]byte, error) {
 			fmt.Fprintf(&filter, "-A %s -m owner --uid-owner %d -j RETURN\n", filterChain, options.CoreUID)
 			fmt.Fprintf(&filter, "-A %s -p tcp --dport 853 -j REJECT\n", filterChain)
 		}
-		for _, entry := range selected.Rules {
-			if entry.Action == "block" {
-				fmt.Fprintf(&filter, "-A %s -m owner --uid-owner %d -j REJECT\n", filterChain, entry.UID)
-			}
+		for _, uid := range allBlockedUIDs {
+			fmt.Fprintf(&filter, "-A %s -m owner --uid-owner %d -j REJECT\n", filterChain, uid)
 		}
 		filter.WriteString("COMMIT\n")
 
@@ -253,6 +282,9 @@ func buildRoutingPlan(raw []byte, options routingOptions) ([]byte, error) {
 			fmt.Fprintf(&nat, "-A %s -o lo -j RETURN\n", dnsChain)
 			fmt.Fprintf(&nat, "-A %s -o aurorazt+ -j RETURN\n", dnsChain)
 			fmt.Fprintf(&nat, "-A %s -d 127.0.0.0/8 -j RETURN\n", dnsChain)
+			for _, uid := range allBlockedUIDs {
+				fmt.Fprintf(&nat, "-A %s -m owner --uid-owner %d -j RETURN\n", dnsChain, uid)
+			}
 			fmt.Fprintf(&nat, "-A %s -p udp --dport 53 -j REDIRECT --to-ports %d\n", dnsChain, dnsPort)
 			fmt.Fprintf(&nat, "-A %s -p tcp --dport 53 -j REDIRECT --to-ports %d\n", dnsChain, dnsPort)
 			nat.WriteString("COMMIT\n")

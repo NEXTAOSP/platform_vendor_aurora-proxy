@@ -32,15 +32,16 @@ const (
 )
 
 type startRequest struct {
-	ProfileID       string          `json:"profile_id"`
-	ProfileYAML     string          `json:"profile_yaml"`
-	Subscription    bool            `json:"subscription"`
-	Overrides       json.RawMessage `json:"overrides,omitempty"`
-	Policy          json.RawMessage `json:"policy"`
-	ApplicationUIDs []int           `json:"application_uids"`
-	ExemptUIDs      []int           `json:"exempt_uids"`
-	BypassNetworks  []string        `json:"bypass_networks"`
-	SkipRouting     bool            `json:"skip_routing,omitempty"` // testing/core-only fallback
+	ProfileID           string          `json:"profile_id"`
+	ProfileYAML         string          `json:"profile_yaml"`
+	Subscription        bool            `json:"subscription"`
+	Overrides           json.RawMessage `json:"overrides,omitempty"`
+	Policy              json.RawMessage `json:"policy"`
+	ApplicationUIDs     []int           `json:"application_uids"`
+	ExemptUIDs          []int           `json:"exempt_uids"`
+	FirewallBlockedUIDs []int           `json:"firewall_blocked_uids,omitempty"`
+	BypassNetworks      []string        `json:"bypass_networks"`
+	SkipRouting         bool            `json:"skip_routing,omitempty"` // testing/core-only fallback
 }
 
 type reloadRequest struct {
@@ -261,12 +262,13 @@ func (d *daemonServer) handleStart(w http.ResponseWriter, r *http.Request) {
 
 	if !req.SkipRouting {
 		opts := policy.RoutingOptions{
-			CoreUID:         d.core.coreUID,
-			ExemptUIDs:      req.ExemptUIDs,
-			ApplicationUIDs: req.ApplicationUIDs,
-			Bypass:          bypassPrefixes,
-			DNSPort:         dnsPort,
-			CoreAlive:       d.core.Alive,
+			CoreUID:             d.core.coreUID,
+			ExemptUIDs:          req.ExemptUIDs,
+			ApplicationUIDs:     req.ApplicationUIDs,
+			FirewallBlockedUIDs: req.FirewallBlockedUIDs,
+			Bypass:              bypassPrefixes,
+			DNSPort:             dnsPort,
+			CoreAlive:           d.core.Alive,
 		}
 		routeCtx, routeCancel := context.WithCancel(context.Background())
 		routeDone := make(chan error, 1)
@@ -522,12 +524,13 @@ func (d *daemonServer) handleRefreshRouting(w http.ResponseWriter, r *http.Reque
 	}
 
 	opts := policy.RoutingOptions{
-		CoreUID:         d.core.coreUID,
-		ExemptUIDs:      req.ExemptUIDs,
-		ApplicationUIDs: req.ApplicationUIDs,
-		Bypass:          bypassPrefixes,
-		DNSPort:         dnsPort,
-		CoreAlive:       d.core.Alive,
+		CoreUID:             d.core.coreUID,
+		ExemptUIDs:          req.ExemptUIDs,
+		ApplicationUIDs:     req.ApplicationUIDs,
+		FirewallBlockedUIDs: req.FirewallBlockedUIDs,
+		Bypass:              bypassPrefixes,
+		DNSPort:             dnsPort,
+		CoreAlive:           d.core.Alive,
 	}
 	routeCtx, routeCancel := context.WithCancel(context.Background())
 	routeDone := make(chan error, 1)
