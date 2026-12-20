@@ -121,6 +121,9 @@ func TestRejectUnsafeRoutingOptions(t *testing.T) {
 	o.ApplicationUIDs = []int{10001, 10001}
 	cases = append(cases, o)
 	o = testRoutingOptions()
+	o.FirewallBlockedUIDs = []int{1000}
+	cases = append(cases, o)
+	o = testRoutingOptions()
 	o.Bypass = []netip.Prefix{{}}
 	cases = append(cases, o)
 	o = testRoutingOptions()
@@ -216,6 +219,7 @@ func TestDNSInterceptionBypassesAndConnmark(t *testing.T) {
 				"-A aurora_proxy_dns -o lo -j RETURN",
 				"-A aurora_proxy_dns -o aurorazt+ -j RETURN",
 				"-A aurora_proxy_dns -d 127.0.0.0/8 -j RETURN",
+				"-A aurora_proxy_dns -m owner --uid-owner 10003 -j RETURN",
 				"-A aurora_proxy_dns -p udp --dport 53 -j REDIRECT --to-ports 1053",
 				"-A aurora_proxy_dns -p tcp --dport 53 -j REDIRECT --to-ports 1053",
 			} {
@@ -311,6 +315,37 @@ func TestFakeIPTrafficAlwaysReachesCore(t *testing.T) {
 	for _, family := range decodePlan(t, raw, opts).Families {
 		if strings.Contains(family.Mangle, "198.18.0.0/15") || family.Nat != "" {
 			t.Fatal("core DNS disabled: no fake-ip mark and no DNS redirect expected")
+		}
+	}
+}
+
+func TestFirewallBlockedUIDsCannotBypassViaProxyOrFakeIP(t *testing.T) {
+	opts := testRoutingOptions()
+	// 10001 is explicitly set to "proxy" in policy, 10003 is default-proxied, and 10123 is exempt.
+	opts.FirewallBlockedUIDs = []int{10001, 10003, 10123}
+	plan := decodePlan(t, `{"version":1,"mode":"default-proxy","rules":[{"uid":10001,"action":"proxy"}]}`, opts)
+	for _, family := range plan.Families {
+		for _, blocked := range []string{"10001", "10003"} {
+			if strings.Contains(family.Mangle, "--uid-owner "+blocked+" -p tcp -j MARK") {
+				t.Fatalf("IPv%d firewall-blocked UID %s must never be marked for TPROXY", family.Family, blocked)
+			}
+			if !strings.Contains(family.Filter, "-A aurora_proxy_block -m owner --uid-owner "+blocked+" -j REJECT") {
+				t.Fatalf("IPv%d filter missing REJECT for firewall-blocked UID %s", family.Family, blocked)
+			}
+			if family.Family == 4 {
+				blkIdx := strings.Index(family.Mangle, "--uid-owner "+blocked+" -j RETURN")
+				fakeIdx := strings.Index(family.Mangle, "198.18.0.0/15")
+				if blkIdx < 0 || fakeIdx < 0 || blkIdx > fakeIdx {
+					t.Fatalf("firewall-blocked UID %s must RETURN before Fake-IP marking (blk=%d fake=%d)", blocked, blkIdx, fakeIdx)
+				}
+				if !strings.Contains(family.Nat, "-A aurora_proxy_dns -m owner --uid-owner "+blocked+" -j RETURN") {
+					t.Fatalf("nat DNS must bypass firewall-blocked UID %s", blocked)
+				}
+			}
+		}
+		// Exempt UID 10123 must never be rejected even if passed in FirewallBlockedUIDs.
+		if strings.Contains(family.Filter, "--uid-owner 10123 -j REJECT") {
+			t.Fatal("exempt UID 10123 must not be blocked in filter")
 		}
 	}
 }

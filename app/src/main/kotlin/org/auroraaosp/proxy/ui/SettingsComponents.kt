@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package org.auroraaosp.proxy.ui
 
+import org.auroraaosp.proxy.data.FirewallPolicyBridge
 import org.prismengine.core.*
 
 internal fun buildSettingsCollections(
@@ -12,20 +13,111 @@ internal fun buildSettingsCollections(
     onImportBackup: () -> Unit,
 ): List<PrismCollection> {
     val s = state.settings
+    val fw = state.firewallGlobal
+    val ts = fw.trackerShield
     val caps = state.status.capabilities
     val logLevels = listOf("silent", "error", "warning", "info", "debug")
     val findModes = listOf("off", "strict", "always")
     val dnsModes = listOf("fake-ip", "redir-host")
+    val cleartextOptions = listOf("关闭（允许明文）", "仅记录日志", "阻断非 TLS 明文")
+    val cleartextSelected = when (fw.cleartextPolicy) {
+        FirewallPolicyBridge.CLEARTEXT_LOG -> 1
+        FirewallPolicyBridge.CLEARTEXT_REJECT -> 2
+        else -> 0
+    }
+    val trackerModeOptions = listOf("关闭", "仅观察", "主动拦截")
 
     val stealthSummary = buildString {
         append("VpnService: 否 · tun0: 无 · 全局 HTTP Proxy: 无\n")
         append("fwmark: ${state.status.stealth.tproxyFwmark}\n")
         append("内核 TPROXY: ${if (caps.hasTProxy) "支持" else "未检测到"} · xt_owner: ${if (caps.hasOwnerMatch) "支持" else "未检测到"}\n")
-        append("ROM 资源预留: ${if (caps.reservationInstalled) "已安装 (表 900-931 / 优先级 9000-9031)" else "未安装"}")
+        append("ROM 资源预留: ${if (caps.reservationInstalled) "已安装 (表 900-931 / 优先级 9000-9031)" else "未安装"}\n")
+        append("系统防火墙融合: ${if (fw.supported) "VoltageOS 传输层防火墙已接管" else "基础后台联网策略"}")
         if (caps.diagnostic.isNotBlank()) append("\n诊断: ${caps.diagnostic}")
     }
 
+    val firewallNodes = buildList {
+        if (fw.supported) {
+            add(
+                PrismNode.Toggle(
+                    NodeLabel(
+                        "fw-restrict-new",
+                        "新装应用默认禁止联网",
+                        "安装新应用时自动写入系统防火墙拒绝联网（POLICY_REJECT_ALL）",
+                        "⊘",
+                    ),
+                    checked = fw.restrictNewApps,
+                    onChange = model::setRestrictNewApps,
+                )
+            )
+            add(
+                PrismNode.Choice(
+                    NodeLabel(
+                        "fw-cleartext",
+                        "全局明文流量限制",
+                        "阻止或记录非 TLS 明文网络通信（建议先开启私人 DNS）",
+                        "◈",
+                    ),
+                    options = cleartextOptions,
+                    selected = cleartextSelected,
+                    onSelect = { idx ->
+                        val policy = when (idx) {
+                            1 -> FirewallPolicyBridge.CLEARTEXT_LOG
+                            2 -> FirewallPolicyBridge.CLEARTEXT_REJECT
+                            else -> FirewallPolicyBridge.CLEARTEXT_OFF
+                        }
+                        model.setCleartextPolicy(policy)
+                    },
+                )
+            )
+        }
+        if (ts.available) {
+            add(
+                PrismNode.Choice(
+                    NodeLabel(
+                        "fw-tracker-mode",
+                        "Tracker Shield DNS 追踪拦截",
+                        "在系统 dnsproxyd 层优先于代理 DNS 过滤 · 近 7 天拦截 ${ts.blocked7d} / 观察 ${ts.observed7d}（规则 ${ts.tableEntries} 条）",
+                        "◎",
+                    ),
+                    options = trackerModeOptions,
+                    selected = ts.mode.coerceIn(0, 2),
+                    onSelect = model::setTrackerShieldMode,
+                )
+            )
+            add(
+                PrismNode.Action(
+                    NodeLabel(
+                        "fw-tracker-dashboard",
+                        "打开 Tracker Shield 详细面板",
+                        "按应用查看追踪器命中记录、白名单放行与权限审计",
+                        "↗",
+                    ),
+                    invoke = model::openTrackerShieldDashboard,
+                )
+            )
+        }
+        if (!fw.supported && !ts.available) {
+            add(
+                PrismNode.Action(
+                    NodeLabel(
+                        "fw-compat-info",
+                        "系统防火墙能力状态",
+                        "当前系统未检测到 VoltageOS 传输层防火墙扩展，仅启用基础后台联网控制",
+                        "ℹ",
+                    ),
+                    invoke = { model.refreshFirewallState() },
+                )
+            )
+        }
+    }
+
     return listOf(
+        PrismCollection(
+            "voltage-firewall",
+            "系统防火墙与追踪拦截（VoltageOS）",
+            firewallNodes,
+        ),
         PrismCollection(
             "stealth", "底层透明代理与隐蔽状态",
             listOf(

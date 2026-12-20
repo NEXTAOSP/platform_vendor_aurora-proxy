@@ -49,9 +49,18 @@ var readBootID = func() string {
 	return strings.TrimSpace(string(raw))
 }
 
+func normalizeRoutingOptionsSlice(s []int) []int {
+	if len(s) == 0 {
+		return nil
+	}
+	return append([]int(nil), s...)
+}
+
 func sameRoutingOptions(a, b routingOptions) bool {
 	a.CoreAlive = nil
 	b.CoreAlive = nil
+	a.FirewallBlockedUIDs = normalizeRoutingOptionsSlice(a.FirewallBlockedUIDs)
+	b.FirewallBlockedUIDs = normalizeRoutingOptionsSlice(b.FirewallBlockedUIDs)
 	return reflect.DeepEqual(a, b)
 }
 
@@ -102,6 +111,7 @@ func openDurableRoutingBackend(directory string, raw []byte, options routingOpti
 	}
 	options.ExemptUIDs = append([]int(nil), options.ExemptUIDs...)
 	options.ApplicationUIDs = append([]int(nil), options.ApplicationUIDs...)
+	options.FirewallBlockedUIDs = normalizeRoutingOptionsSlice(options.FirewallBlockedUIDs)
 	options.Bypass = append(options.Bypass[:0:0], options.Bypass...)
 	normalized, err := normalize(raw)
 	if err != nil {
@@ -408,6 +418,7 @@ func (b *durableRoutingBackend) Prepare(raw []byte, options routingOptions) erro
 	}
 	options.ExemptUIDs = append([]int(nil), options.ExemptUIDs...)
 	options.ApplicationUIDs = append([]int(nil), options.ApplicationUIDs...)
+	options.FirewallBlockedUIDs = normalizeRoutingOptionsSlice(options.FirewallBlockedUIDs)
 	options.Bypass = append(options.Bypass[:0:0], options.Bypass...)
 	b.proposed = normalized
 	b.options = options
