@@ -10,6 +10,10 @@
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="android.permission.INTERACT_ACROSS_USERS" />
     <uses-permission android:name="android.permission.MANAGE_USERS" />
+    <uses-permission android:name="android.permission.MANAGE_NETWORK_POLICY" />
+    <uses-permission android:name="android.permission.OBSERVE_NETWORK_POLICY" />
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+    <uses-permission android:name="android.permission.MANAGE_TRACKER_SHIELD" />
     <uses-permission android:name="org.prismengine.permission.READ_ACTIVE_THEME" />
 
     <application
@@ -30,6 +34,10 @@
             </intent-filter>
             <intent-filter>
                 <action android:name="org.auroraaosp.proxy.ACTION_OPEN" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="org.auroraaosp.proxy.ACTION_FIREWALL" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>

@@ -318,6 +318,43 @@ data class AppPolicyConfig(
     }
 }
 
+data class AppFirewallState(
+    val blockAll: Boolean = false,
+    val blockWifi: Boolean = false,
+    val blockCellular: Boolean = false,
+    val blockVpn: Boolean = false,
+    val blockBackground: Boolean = false,
+) {
+    val hasAnyRestriction: Boolean
+        get() = blockAll || blockWifi || blockCellular || blockVpn || blockBackground
+
+    val isVpnLockdown: Boolean
+        get() = !blockAll && blockWifi && blockCellular && !blockVpn
+}
+
+data class TrackerShieldStatus(
+    val available: Boolean = false,
+    val mode: Int = 0, // 0 = off, 1 = observe, 2 = block
+    val tableLoaded: Boolean = false,
+    val tableEntries: Int = 0,
+    val blocked7d: Int = 0,
+    val observed7d: Int = 0,
+) {
+    val modeLabel: String
+        get() = when (mode) {
+            1 -> "仅观察"
+            2 -> "主动拦截"
+            else -> "已关闭"
+        }
+}
+
+data class FirewallGlobalState(
+    val supported: Boolean = false,
+    val restrictNewApps: Boolean = false,
+    val cleartextPolicy: Int = -1, // -1 = off, 1 = log, 2 = reject
+    val trackerShield: TrackerShieldStatus = TrackerShieldStatus(),
+)
+
 data class InstalledAppInfo(
     val packageName: String,
     val label: String,

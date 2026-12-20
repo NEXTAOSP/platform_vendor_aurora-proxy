@@ -11,6 +11,10 @@ android_app {
     system_ext_specific: true,
     privileged: true,
     certificate: "platform",
+    overrides: [
+        "Datura",
+        "Firewall",
+    ],
     required: [
         "aurora_proxy_privapp_permissions",
         "aurora_proxy_daemon",

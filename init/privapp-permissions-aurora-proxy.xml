@@ -8,5 +8,9 @@
         <permission name="android.permission.START_ACTIVITIES_FROM_BACKGROUND"/>
         <permission name="android.permission.READ_PHONE_STATE" />
         <permission name="android.permission.READ_PRIVILEGED_PHONE_STATE" />
+        <permission name="android.permission.MANAGE_NETWORK_POLICY" />
+        <permission name="android.permission.OBSERVE_NETWORK_POLICY" />
+        <permission name="android.permission.WRITE_SECURE_SETTINGS" />
+        <permission name="android.permission.MANAGE_TRACKER_SHIELD" />
     </privapp-permissions>
 </permissions>

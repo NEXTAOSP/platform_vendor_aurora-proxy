@@ -351,6 +351,8 @@ class ProxyRepository(private val context: Context) {
         if (yaml.isBlank()) error("当前配置内容为空")
 
         val resolved = resolver.resolveForDaemon(state.appPolicy)
+        val firewallBlockedUids = FirewallPolicyBridge(context)
+            .getFullyBlockedAppUids(resolved.exemptUids.toSet())
         val bypass = mutableListOf<String>()
         if (state.settings.bypassLan) {
             bypass += listOf("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")
@@ -368,6 +370,7 @@ class ProxyRepository(private val context: Context) {
             put("policy", resolved.policyJson)
             put("application_uids", JSONArray(resolved.applicationUids))
             put("exempt_uids", JSONArray(resolved.exemptUids))
+            put("firewall_blocked_uids", JSONArray(firewallBlockedUids))
             put("bypass_networks", JSONArray(bypass.distinct()))
         }
         StartPayloadResult(payload = payload, warnings = resolved.warnings)
